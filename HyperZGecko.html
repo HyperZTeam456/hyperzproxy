@@ -647,19 +647,52 @@ function clearRelayFailed(url) {
 }
 async function pickWisp(prefIndex = 0) {
   const locOpts = hzLocationInfo().options;
+  const withDeadline = (p, fallback, ms) => Promise.race([p, new Promise((res) => setTimeout(() => res(fallback), ms))]);
   try {
-    let forcedRelay = locOpts.relayUrl || '';
+    let forcedRelay = String(locOpts.relayUrl || '').trim();
     const explicit = !!forcedRelay;
-    if (!forcedRelay) { try { forcedRelay = window.__hzForcedRelay || localStorage.getItem('hzp.forceRelay') || localStorage.getItem('hz.forcedWispRelay') || ''; } catch (e) {} }
-    if (forcedRelay && prefIndex === 0 && /^wss?:\/\//i.test(forcedRelay) && (explicit || !loadFailedRelays()[forcedRelay])) {
-      window.__hzWispProbe = [{ url: forcedRelay, ok: true, forced: true }];
-      window.__hzCurrentWisp = forcedRelay;
-      return forcedRelay;
+    if (!forcedRelay) {
+      try { forcedRelay = String(window.__hzForcedRelay || localStorage.getItem('hzp.forceRelay') || localStorage.getItem('hz.forcedWispRelay') || '').trim(); } catch (e) { forcedRelay = ''; }
+    }
+    if (forcedRelay && !/^wss?:\/\/[^\s]+$/i.test(forcedRelay)) {
+      hzTrace('__hzPickTrace', { phase: 'forced', url: forcedRelay.slice(0, 120), forced: true, explicit, ok: false, reason: 'invalid-url', chosenUrl: null });
+      forcedRelay = '';
+    }
+    if (forcedRelay && prefIndex === 0) {
+      const failedBefore = !!loadFailedRelays()[forcedRelay];
+      if (!explicit && failedBefore) {
+        hzTrace('__hzPickTrace', { phase: 'forced', url: forcedRelay, forced: true, explicit: false, ok: false, reason: 'skipped-recent-failure', chosenUrl: null });
+      } else {
+        const probeT0 = performance.now();
+        const probe = await withDeadline(hzRelayAttempt(forcedRelay, { handshakeMs: WISP_HANDSHAKE_MS, egressMs: WISP_EGRESS_MS, egressHost: WISP_EGRESS_HOST, egressPort: WISP_EGRESS_PORT }).promise, null, 6000);
+        const probeMs = Math.round(performance.now() - probeT0);
+        const forcedOk = !!(probe && probe.ok);
+        const forcedWhy = forcedOk ? 'validated' : ((probe && probe.finish) || 'validation-timeout');
+        hzTrace('__hzPickTrace', { phase: 'forced', url: forcedRelay, forced: true, explicit, ok: forcedOk, ms: probeMs, protocol: probe && probe.protocol || '', reason: forcedWhy, chosenUrl: forcedOk ? forcedRelay : null });
+        if (forcedOk) {
+          const health = hzRelayHealthLoad();
+          hzRelayHealthNote(health, forcedRelay, true, { ms: probeMs, protocol: probe.protocol || '' });
+          hzRelayHealthSave(health);
+          clearRelayFailed(forcedRelay);
+          const probeList = [{ url: forcedRelay, ok: true, opened: true, ms: probeMs, protocol: probe.protocol || '', forced: true }];
+          window.__hzWispProbe = probeList;
+          const race = recordTransportRace({ stun: null, perServer: [], wispProbes: probeList, chosenUrl: forcedRelay, elapsedMs: probeMs });
+          race.reason = 'forced-validated';
+          race.forced = true;
+          hzTrace('__hzPickTrace', { phase: 'pick', elapsedMs: probeMs, okCount: 1, openedCount: 1, chosenUrl: forcedRelay, prefIndex, forced: true, failedCount: Object.keys(loadFailedRelays()).length });
+          window.__hzCurrentWisp = forcedRelay;
+          return forcedRelay;
+        }
+        const health = hzRelayHealthLoad();
+        hzRelayHealthNote(health, forcedRelay, false, {});
+        hzRelayHealthSave(health);
+        markRelayFailed(forcedRelay);
+        console.warn('[hzp] forced relay failed validation, falling back to relay race:', forcedRelay, forcedWhy);
+      }
     }
   } catch (e) {}
   if (navigator.onLine === false) { window.__hzCurrentWisp = ''; return null; }
   const bySpeed = (rs) => rs.sort((a, b) => (a.ms || 0) - (b.ms || 0));
-  const withDeadline = (p, fallback, ms) => Promise.race([p, new Promise((res) => setTimeout(() => res(fallback), ms))]);
   const raceT0 = performance.now();
   const webrtcWanted = !!WEBRTC_WISP_SIGNAL_URL;
   const stunPromise = webrtcWanted ? gatherStunRace().catch(() => null) : Promise.resolve(null);
@@ -2216,11 +2249,31 @@ async function bootOnce() {
     resetLoadNotice();
     window.__hzLoadError = null;
     const loadUrl = String(u || '');
+    let stallTimer = null;
+    let stalled = false;
+    stallTimer = setTimeout(async () => {
+      if (mySeq !== navSeq || !hzNavBusy) return;
+      try {
+        const wisp = window.__hzCurrentWisp || '';
+        if (!/^wss?:\/\//i.test(wisp)) return;
+        const r = await Promise.race([
+          hzRelayAttempt(wisp, { handshakeMs: WISP_HANDSHAKE_MS, egressMs: WISP_EGRESS_MS, egressHost: WISP_EGRESS_HOST, egressPort: WISP_EGRESS_PORT }).promise,
+          new Promise((res) => setTimeout(() => res(null), 6000))
+        ]);
+        if (mySeq !== navSeq) return;
+        if (!r || !r.ok) {
+          stalled = true;
+          say('Relay connection lost - restarting engine...');
+          await saveResumeAndReload(loadUrl);
+        }
+      } catch (e) {}
+    }, 45000);
     try {
       const r = await origLoad(u);
       lastGuestUrl = loadUrl;
       return r;
     } finally {
+      if (stallTimer && !stalled) clearTimeout(stallTimer);
       hzNavBusy = false;
       hzLastNavAt = performance.now();
       setTimeout(() => { if (mySeq === navSeq) checkGuestLoadError(loadUrl); }, 150);
@@ -2258,10 +2311,10 @@ async function bootOnce() {
   let watchdogFails = 0;
   let watchdogRetryTimer = null;
   let reconnecting = false;
-  const saveResumeAndReload = async () => {
+  const saveResumeAndReload = async (explicitTarget) => {
     try {
-      let cur = lastGuestUrl;
-      if (gecko && !hzNavBusy) {
+      let cur = explicitTarget || lastGuestUrl;
+      if (!explicitTarget && gecko && !hzNavBusy) {
         const u = await evalProbeVal(gecko, 'location.href', 2500);
         if (u && /^(https?:|data:|about:)/.test(u)) cur = u;
       }
