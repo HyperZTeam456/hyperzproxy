@@ -25,11 +25,46 @@ function hzTextToBytes(text) {
   for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
   return u;
 }
-window.__HZ_WASM_URL = URL.createObjectURL(new Blob([hzTextToBytes(document.getElementById('hzWasmZst').textContent)], { type: 'application/octet-stream' }));
+const __hzWasmEl = document.getElementById('hzWasmZst');
+window.__HZ_WASM_URL = URL.createObjectURL(new Blob([hzTextToBytes(__hzWasmEl.textContent)], { type: 'application/octet-stream' }));
+try { __hzWasmEl.remove(); } catch (e) {}
 
 const statusEl = document.getElementById('status');
 function say(msg) { try { statusEl.textContent = String(msg); statusEl.style.display = 'block'; } catch (e) {} }
 function hideStatus() { try { statusEl.textContent = ''; statusEl.style.display = 'none'; } catch (e) {} }
+const hzTransportWS = { list: [] };
+(() => {
+  const OW = window.WebSocket;
+  if (!OW) return;
+  function HzTrackedWS(url, proto) {
+    const ws = proto === undefined ? new OW(url) : new OW(url, proto);
+    try {
+      let isProbe = false;
+      try { isProbe = !!window.__hzNextWsProbe; window.__hzNextWsProbe = false; } catch (e) {}
+      const rec = { ws, url: String(url || ''), proto: proto === undefined ? '' : String(proto), phase: window.__hzStage === 'ready' ? 'post' : 'boot', probe: isProbe, at: Date.now(), open: false, closed: false };
+      hzTransportWS.list.push(rec);
+      if (hzTransportWS.list.length > 400) hzTransportWS.list.splice(0, 200);
+      ws.addEventListener('open', () => { rec.open = true; });
+      ws.addEventListener('close', () => { rec.closed = true; });
+      ws.addEventListener('error', () => { rec.closed = true; });
+    } catch (e) {}
+    return ws;
+  }
+  HzTrackedWS.prototype = OW.prototype;
+  for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) HzTrackedWS[k] = OW[k];
+  window.WebSocket = HzTrackedWS;
+})();
+window.__hzTransportWS = hzTransportWS;
+function hzLiveTransportAlive() {
+  try {
+    const cur = window.__hzCurrentWisp || '';
+    for (const r of hzTransportWS.list) {
+      if (!r || r.closed || r.probe || !r.ws || r.ws.readyState !== 1) continue;
+      if (r.url === cur) return true;
+    }
+  } catch (e) {}
+  return false;
+}
 function mark(name) { try { performance.mark(name); } catch (e) {} }
 function showBootError(message, onRetry, noRetry) {
   window.__hzStage = 'failed';
@@ -79,7 +114,7 @@ function hzPatchSharedMemory(bytes) {
 }
 window.__hzPatchWasmShared = hzPatchSharedMemory;
 const HZ_START_PAGE = 'data:text/html,<title>HyperZ Start</title><h1>HyperZ Start</h1>';
-const HZ_OPTION_KEYS = ['engine', 'inject', 'gpu', 'mem', 'scale', 'scrollspeed', 'gesturespeed', 'jit', 'proxy', 'width', 'height', 'relay', 'relayUrl', 'webrtcSignal', 'selftest', 'webrtcTest'];
+const HZ_OPTION_KEYS = ['engine', 'inject', 'gpu', 'mem', 'scale', 'scrollspeed', 'gesturespeed', 'jit', 'proxy', 'width', 'height', 'relay', 'relayUrl', 'webrtcSignal', 'selftest', 'webrtcTest', 'memlimit'];
 function hzDecodeTarget(raw) {
   let t = String(raw || '').trim();
   if (!t) return '';
@@ -134,16 +169,24 @@ function parseLocation() {
       try { v = decodeURIComponent(v); } catch (e) {}
       rawTarget = v;
     } else {
-      const targetText = search.slice(first.start);
-      rawTarget = targetText;
-      if (targetText.indexOf('?') < 0 && !/^(?:https?|data|about)%3a/i.test(targetText)) {
-        let tEnd = search.length;
+      const firstTok = first.tok;
+      if (/^(?:https?|data|about)%3a/i.test(firstTok)) {
+        rawTarget = firstTok;
         for (let k = idx + 1; k < parts.length; k++) {
-          if (!isOpt(parts[k].tok) || rawKeyOf(parts[k].tok) === 'url') break;
-          options[keyOf(parts[k].tok)] = valDec(parts[k].tok);
-          if (tEnd === search.length) tEnd = parts[k].start;
+          if (isOpt(parts[k].tok) && rawKeyOf(parts[k].tok) !== 'url') options[keyOf(parts[k].tok)] = valDec(parts[k].tok);
         }
-        rawTarget = search.slice(first.start, tEnd).replace(/&+$/, '');
+      } else {
+        const targetText = search.slice(first.start);
+        rawTarget = targetText;
+        if (targetText.indexOf('?') < 0) {
+          let tEnd = search.length;
+          for (let k = idx + 1; k < parts.length; k++) {
+            if (!isOpt(parts[k].tok) || rawKeyOf(parts[k].tok) === 'url') break;
+            options[keyOf(parts[k].tok)] = valDec(parts[k].tok);
+            if (tEnd === search.length) tEnd = parts[k].start;
+          }
+          rawTarget = search.slice(first.start, tEnd).replace(/&+$/, '');
+        }
       }
     }
   }
@@ -508,7 +551,7 @@ function hzRelayAttempt(url, opts) {
   const attempt = (protocol) => new Promise((res) => {
       const t0 = performance.now();
       let ws;
-      try { ws = protocol ? new WebSocket(url, protocol) : new WebSocket(url); } catch (e) { res({ protocol: protocol || '(none)', opened: false, finish: 'ctor-error', ms: 0 }); return; }
+      try { window.__hzNextWsProbe = true; ws = protocol ? new WebSocket(url, protocol) : new WebSocket(url); } catch (e) { window.__hzNextWsProbe = false; res({ protocol: protocol || '(none)', opened: false, finish: 'ctor-error', ms: 0 }); return; }
       ctl.sockets.push(ws);
       ws.binaryType = 'arraybuffer';
       const base = { protocol: protocol || '(none)', opened: false, openMs: null, handshake: null, handshakeMs: null, egressOk: false, finish: null, ms: null };
@@ -1159,13 +1202,13 @@ const isAd=(n)=>{if(!n||!n.classList)return false;if(n===document.documentElemen
 const G=/^(HTML|BODY|HEAD|MAIN|HEADER|FOOTER|NAV|FORM|ARTICLE|SECTION|VIDEO|AUDIO|CANVAS)$/;
 const alive=()=>!!(document.documentElement&&document.body);
 const kill=(n)=>{try{if(!alive()||!n)return;if(n===document.documentElement||n===document.body||n===document.head)return;if(n.contains&&n.contains(document.body))return;n.remove();}catch(e){}};
-const pn=(n)=>{try{if(!alive()||!n||n.nodeType!==1)return;const tg=n.tagName;if(G.test(tg))return;if(n.querySelector&&n.querySelector('main, [role="main"], h1'))return;const a=isAd(n)||(n.src&&blg(n.src));if(a){try{S.killed.push((tg+'#'+(n.id||'')+'.'+String(n.className||'').slice(0,70)+' src='+String(n.src||'').slice(0,110)).slice(0,210));if(S.killed.length>50)S.killed.shift();}catch(e){}kill(n);}}catch(e){}};
+const pn=(n)=>{try{if(!alive()||!n||n.nodeType!==1)return;const tg=n.tagName;if(G.test(tg))return;const __a=isAd(n),__s=!__a&&!!n.src;if(!__a&&!__s)return;if(n.querySelector&&n.querySelector('main, [role="main"], h1'))return;const a=__a||blg(n.src);if(a){try{S.killed.push((tg+'#'+(n.id||'')+'.'+String(n.className||'').slice(0,70)+' src='+String(n.src||'').slice(0,110)).slice(0,210));if(S.killed.length>50)S.killed.shift();}catch(e){}kill(n);}}catch(e){}};
 let pq=[],ss=false;
-const drain=()=>{ss=false;const b=pq;pq=[];if(!alive())return;for(const n of b){try{pn(n);if(n.querySelectorAll)n.querySelectorAll('*').forEach(pn);}catch(e){}}};
+const drain=()=>{ss=false;const b=pq;pq=[];if(!alive())return;for(const n of b){try{if(!n||n.nodeType!==1)continue;pn(n);if(n.querySelectorAll)n.querySelectorAll('*').forEach(pn);}catch(e){}}};
 const sched=()=>{if(!ss){ss=true;setTimeout(drain,150);}};
 try{new MutationObserver((ms)=>{if(!alive())return;for(const m of ms){for(const n of m.addedNodes)pq.push(n);}if(pq.length)sched();}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
 const fs2=()=>{try{if(!alive())return;const t=document.getElementsByTagName('*');for(let i=t.length-1;i>=0;i--)pn(t[i]);}catch(e){}};
-setInterval(fs2,15000);
+setInterval(fs2,60000);
 const of=window.fetch;
 if(of)window.fetch=function(i,init){let hit=false;try{const u=(typeof i==='string')?i:(i&&i.url);hit=blg(u);}catch(e){hit=false;}if(hit){try{return Promise.resolve(new Response(null,{status:204}));}catch(e){try{return Promise.resolve(new Response(null,{status:200}));}catch(e2){}}}return of.apply(this,arguments);};
 const oo=XMLHttpRequest.prototype.open;
@@ -1398,9 +1441,10 @@ const rtcShim2Js = `
       return true;
     } catch (e) { push('inbox err ' + (e && e.message || e)); return false; }
   };
-  let fastTimer = null, fastUntil = 0;
+  let fastTimer = null, fastUntil = 0, pumpTimer = null, pumpStarted = false;
   const fast = () => { fastTimer = null; if (Date.now() >= fastUntil) return; tick(); if (Date.now() < fastUntil) fastTimer = setTimeout(fast, 15); };
-  setInterval(() => { if (tick()) { fastUntil = Date.now() + 4000; if (!fastTimer) fastTimer = setTimeout(fast, 15); } }, 80);
+  const startPump = () => { if (pumpStarted) return; pumpStarted = true; pumpTimer = setInterval(() => { if (tick()) { fastUntil = Date.now() + 4000; if (!fastTimer) fastTimer = setTimeout(fast, 15); } }, 80); };
+  try { const OPC = W.RTCPeerConnection; if (OPC && !OPC.__hzLazy) { const PCW = function (cfg) { const pc = new OPC(cfg); startPump(); return pc; }; PCW.prototype = OPC.prototype; try { Object.setPrototypeOf(PCW, OPC); } catch (e) {} OPC.__hzLazy = 1; W.RTCPeerConnection = PCW; } } catch (e) {}
   return 'ok';
 })()
 `;
@@ -1470,8 +1514,9 @@ const popupBridgeJs = `
       setTimeout(() => document.addEventListener('mousedown', onDoc, true), 0);
     }, true);
   }
+  function scanNode(node) { try { if (!node || node.nodeType !== 1) return; if (node.tagName === 'SELECT') enhance(node); if (node.querySelectorAll) node.querySelectorAll('select').forEach(enhance); } catch (e) {} }
   function scan() { try { document.querySelectorAll('select').forEach(enhance); } catch (e) {} }
-  try { new MutationObserver(() => { if (scan._t) clearTimeout(scan._t); scan._t = setTimeout(scan, 300); }).observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
+  try { new MutationObserver((muts) => { for (const m of muts) { if (!m.addedNodes || !m.addedNodes.length) continue; for (const n of m.addedNodes) scanNode(n); } }).observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
   scan();
   return 'ok';
 })()
@@ -1648,7 +1693,7 @@ function startRtcBridge(gecko, key) {
     busy = false;
     schedule();
   }
-  function schedule() { setTimeout(pump, performance.now() < activeUntil ? 40 : 1500); }
+  function schedule() { setTimeout(pump, performance.now() < activeUntil ? 40 : 3000); }
   schedule();
 }
 
@@ -1658,7 +1703,10 @@ function loadGecko() {
     geckoModulePromise = (async () => {
       window.__hzGeckoFlavor = 'engine-gecko153';
       const srcUrl = hzAssetUrl('engine-gecko153/gecko.js');
-      const srcBytes = hzTextToBytes(document.getElementById('hzGeckoSrc').textContent);
+      const __hzGeckoEl = document.getElementById('hzGeckoSrc');
+      if (!window.__hzGeckoText) window.__hzGeckoText = __hzGeckoEl ? __hzGeckoEl.textContent : '';
+      const srcBytes = hzTextToBytes(window.__hzGeckoText || '');
+      try { if (__hzGeckoEl) __hzGeckoEl.remove(); } catch (e) {}
       let src = new TextDecoder('utf-8').decode(srcBytes);
       const wheelRe = /on\('wheel', \(e\)=>\{\s*const p = this\.xy\(e\);\s*this\.run\(\{\s*op: OP_WHEEL,\s*x: p\.x,\s*y: p\.y,\s*deltaX: e\.deltaX,\s*deltaY: e\.deltaY,\s*modifiers: this\.mods\(e\)\s*\}\);\s*e\.preventDefault\(\);\s*\}\);/;
       src = src.replace(wheelRe,
@@ -1726,6 +1774,7 @@ function loadGecko() {
       }
       const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
       const mod = await import(url);
+      window.__hzGeckoText = null;
       window.__hzModKeys = JSON.stringify(Object.keys(mod || {}));
       window.__hzGeckoType = typeof (mod || {}).Gecko;
       console.log('[hzp] loadGecko resolved, mod keys:', window.__hzModKeys, 'Gecko:', window.__hzGeckoType);
@@ -1789,7 +1838,19 @@ async function bootOnce() {
   }
   try {
     const rt = sessionStorage.getItem('hz-resume-target') || '';
-    if (rt) { sessionStorage.removeItem('hz-resume-target'); const rn = hzNormalizeTarget(rt); if (!rn.invalid && rn.url) target = rn.url; }
+    if (rt) {
+      sessionStorage.removeItem('hz-resume-target');
+      const rn = hzNormalizeTarget(rt);
+      if (!rn.invalid && rn.url) {
+        let ru = rn.url;
+        const hi = ru.indexOf('#');
+        if (hi > 0) {
+          const hh = ru.slice(hi + 1);
+          if (hh === 'running' || hh === 'summary') { ru = ru.slice(0, hi); window.__hzResumedFromRestart = true; }
+        }
+        target = ru;
+      }
+    }
   } catch (e) {}
   if (loc.invalid) {
     showBootError('Invalid target URL: ' + String(loc.rawTarget || '').slice(0, 120), null, true);
@@ -1815,7 +1876,7 @@ async function bootOnce() {
   window.__hzGpuAvailable = gpuAvailable;
   const wantGpu = gpuAvailable && opts.gpu !== '0';
   const clampNum = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.min(hi, Math.max(lo, n)) : d; };
-  const userScale = clampNum(opts.scale, 1, 0.25, 4);
+  const userScale = clampNum(opts.scale, 1, 0.25, 4) * ((!wantGpu && opts.scale === undefined) ? 0.75 : 1);
   const wheelScale = clampNum(opts.scrollspeed, 2.5, 0.25, 20);
   const gestureScale = clampNum(opts.gesturespeed, 8, 0.25, 20);
   window.__hzDynScale = userScale;
@@ -1823,7 +1884,9 @@ async function bootOnce() {
     const s = window.__hzDynScale;
     const vw = Math.max(320, window.innerWidth);
     const vh = Math.max(240, window.innerHeight);
-    return { w: Math.max(320, Math.round(vw * s)), h: Math.max(240, Math.round(vh * s)) };
+    const minW = wantGpu ? 320 : 850;
+    const minH = wantGpu ? 240 : 650;
+    return { w: Math.max(minW, Math.round(vw * s)), h: Math.max(minH, Math.round(vh * s)) };
   };
   const evalProbeVal = async (gecko, expr, ms) => {
     try {
@@ -1973,7 +2036,7 @@ async function bootOnce() {
       assetBase: './',
       env,
       profile: profileProvider,
-      print: (s) => console.log('[gecko]', s),
+      print: (s) => { console.log('[gecko]', s); try { if (typeof window.__hzOnGuestPrint === 'function') window.__hzOnGuestPrint(String(s)); } catch (e) {} },
       printErr: (s) => console.warn('[gecko]', s)
     };
     geckoOpts.wasm = { url: window.__HZ_WASM_URL, compressed: true };
@@ -2160,7 +2223,15 @@ async function bootOnce() {
   let injectPending = false;
   let lastInject = null;
   const keyLit = JSON.stringify(hzKey);
-  const injectStateExpr = '(window[' + keyLit + '] && window[' + keyLit + '].adblock) ? "1" : "0"';
+  const injectStateExpr = "location.href + '\\n' + ((window[" + keyLit + "] && window[" + keyLit + "].adblock) ? '1' : '0')";
+  let lastGuestUrl = target || '';
+  let lastKnownGuestUrl = target || '';
+  let injectRefreshTimer = null;
+  const scheduleInjectRefresh = (delay) => {
+    if (!injectionEnabled) return;
+    if (injectRefreshTimer) clearTimeout(injectRefreshTimer);
+    injectRefreshTimer = setTimeout(() => { injectRefreshTimer = null; ensureInjected(false); }, delay);
+  };
   const ensureInjected = async (force) => {
     if (injectBusy) { if (force) injectPending = true; return; }
     if (!force && (document.hidden || document.visibilityState !== 'visible')) return;
@@ -2168,11 +2239,13 @@ async function bootOnce() {
     try {
       let needs = force === true;
       if (!needs) {
-        const state = await Promise.race([
-          gecko.evalChrome(injectStateExpr),
-          new Promise((res) => setTimeout(() => res(null), 5000))
-        ]);
-        needs = state === '0';
+        const state = await gecko.evalChrome(injectStateExpr);
+        if (typeof state === 'string') {
+          const nl = state.indexOf('\n');
+          const cur = nl >= 0 ? state.slice(0, nl) : '';
+          if (cur && /^(https?:|data:|about:)/.test(cur)) lastKnownGuestUrl = cur;
+          needs = (nl >= 0 ? state.slice(nl + 1) : state) === '0';
+        }
       }
       if (needs) {
         lastInject = await injectAdblock(gecko, hzKey);
@@ -2183,7 +2256,14 @@ async function bootOnce() {
     injectBusy = false;
     if (injectPending) { injectPending = false; setTimeout(() => ensureInjected(false), 50); }
   };
-  let lastGuestUrl = target || '';
+  window.__hzOnGuestPrint = (line) => {
+    if (window.__hzStage !== 'ready') return;
+    if (line.indexOf('xul_render: load stop') >= 0) {
+      const m = /req=([^\s]+)/.exec(line);
+      if (m && m[1] && /^(https?:|data:|about:)/.test(m[1])) lastKnownGuestUrl = m[1];
+      scheduleInjectRefresh(200);
+    }
+  };
   let loadErrorShown = false;
   let navSeq = 0;
   const parseGuestErrorUri = (uri, fallbackUrl) => {
@@ -2251,26 +2331,32 @@ async function bootOnce() {
     const loadUrl = String(u || '');
     let stallTimer = null;
     let stalled = false;
-    stallTimer = setTimeout(async () => {
+    const probeStall = async (first) => {
       if (mySeq !== navSeq || !hzNavBusy) return;
       try {
         const wisp = window.__hzCurrentWisp || '';
-        if (!/^wss?:\/\//i.test(wisp)) return;
-        const r = await Promise.race([
-          hzRelayAttempt(wisp, { handshakeMs: WISP_HANDSHAKE_MS, egressMs: WISP_EGRESS_MS, egressHost: WISP_EGRESS_HOST, egressPort: WISP_EGRESS_PORT }).promise,
-          new Promise((res) => setTimeout(() => res(null), 6000))
-        ]);
-        if (mySeq !== navSeq) return;
-        if (!r || !r.ok) {
-          stalled = true;
-          say('Relay connection lost - restarting engine...');
-          await saveResumeAndReload(loadUrl);
+        let ok = false;
+        if (/^wss?:\/\//i.test(wisp)) {
+          const r = await Promise.race([
+            hzRelayAttempt(wisp, { handshakeMs: WISP_HANDSHAKE_MS, egressMs: WISP_EGRESS_MS, egressHost: WISP_EGRESS_HOST, egressPort: WISP_EGRESS_PORT }).promise,
+            new Promise((res) => setTimeout(() => res(null), 6000))
+          ]);
+          ok = !!(r && r.ok);
         }
+        if (mySeq !== navSeq || !hzNavBusy) return;
+        if (ok || hzLiveTransportAlive()) return;
+        if (first) { setTimeout(() => { probeStall(false); }, 5000); return; }
+        if (mySeq !== navSeq || !hzNavBusy) return;
+        stalled = true;
+        say('Relay connection lost - restarting engine...');
+        await saveResumeAndReload(loadUrl, 'stall');
       } catch (e) {}
-    }, 45000);
+    };
+    stallTimer = setTimeout(() => { probeStall(true); }, 45000);
     try {
       const r = await origLoad(u);
       lastGuestUrl = loadUrl;
+      lastKnownGuestUrl = loadUrl;
       return r;
     } finally {
       if (stallTimer && !stalled) clearTimeout(stallTimer);
@@ -2279,7 +2365,7 @@ async function bootOnce() {
       setTimeout(() => { if (mySeq === navSeq) checkGuestLoadError(loadUrl); }, 150);
       if (injectionEnabled) {
         setTimeout(() => ensureInjected(false), 150);
-        setTimeout(() => ensureInjected(false), 1300);
+        setTimeout(() => ensureInjected(false), 1500);
       }
     }
   };
@@ -2298,27 +2384,35 @@ async function bootOnce() {
   lastW = d1.w; lastH = d1.h;
   if (injectionEnabled) {
     await ensureInjected(true);
-    setInterval(() => ensureInjected(false), 250);
+    setInterval(() => ensureInjected(false), 15000);
   }
+  await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
   hideStatus();
   window.__hzStage = 'ready';
   window.__hzBootMs = Math.round(performance.now() - t0);
   window.__hzStartPage = !target;
   mark('hz:ready');
   setTimeout(() => { checkGuestLoadError(target); }, 100);
+  setTimeout(() => { try { if (window.__hzStage === 'ready' && !window.__hzMemOver) sessionStorage.removeItem('hz-reload-log'); } catch (e) {} }, 60000);
   try { startRtcBridge(gecko, hzKey); } catch (eRtc) {}
   let watchdogBusy = false;
   let watchdogFails = 0;
   let watchdogRetryTimer = null;
   let reconnecting = false;
-  const saveResumeAndReload = async (explicitTarget) => {
+  const saveResumeAndReload = async (explicitTarget, reason) => {
     try {
-      let cur = explicitTarget || lastGuestUrl;
+      let cur = explicitTarget || lastKnownGuestUrl || lastGuestUrl;
       if (!explicitTarget && gecko && !hzNavBusy) {
-        const u = await evalProbeVal(gecko, 'location.href', 2500);
+        const u = await evalProbeVal(gecko, 'location.href', 1200);
         if (u && /^(https?:|data:|about:)/.test(u)) cur = u;
+        else if (lastKnownGuestUrl) cur = lastKnownGuestUrl;
       }
-      if (cur) { try { sessionStorage.setItem('hz-resume-target', cur); } catch (e) {} }
+      if (cur) {
+        try {
+          sessionStorage.setItem('hz-resume-target', cur);
+          sessionStorage.setItem('hz-reload-reason', reason || 'reload');
+        } catch (e) {}
+      }
       const now = Date.now();
       let log = [];
       try { log = JSON.parse(sessionStorage.getItem('hz-reload-log') || '[]'); } catch (e) { log = []; }
@@ -2334,6 +2428,9 @@ async function bootOnce() {
     try { location.reload(); } catch (e) {}
     return true;
   };
+  const benchRunningExpr = '(typeof benchmarkClient !== "undefined" && !!benchmarkClient._isRunning) ? "1" : "0"';
+  const resultShownExpr = '((location.hash === "#summary" || /Results Summary/.test(document.title || "")) && !!document.querySelector("#summary")) ? "1" : "0"';
+  let watchdogUnknown = 0;
   const runWatchdog = async () => {
     if (watchdogBusy || !gecko || window.__hzStage !== 'ready') return;
     if (document.hidden || document.visibilityState !== 'visible') return;
@@ -2345,20 +2442,52 @@ async function bootOnce() {
     watchdogBusy = true;
     try {
       if (navigator.onLine === false) { reconnecting = true; say('Network offline - waiting for connection...'); return; }
+      const benchActive = await evalProbeVal(gecko, benchRunningExpr, 3000);
+      if (benchActive === '1') {
+        watchdogUnknown = 0;
+        window.__hzWatchdogSkipped = (window.__hzWatchdogSkipped || 0) + 1;
+        if (reconnecting) say('Connection unstable - waiting for benchmark to finish...');
+        return;
+      }
+      if (benchActive === null && watchdogUnknown < 3) {
+        watchdogUnknown++;
+        if (reconnecting) say('Connection unstable - waiting for engine response...');
+        setTimeout(() => { runWatchdog(); }, 3000);
+        return;
+      }
+      watchdogUnknown = 0;
+      const resultShown = await evalProbeVal(gecko, resultShownExpr, 3000);
+      if (resultShown === '1') {
+        window.__hzWatchdogSkipped = (window.__hzWatchdogSkipped || 0) + 1;
+        if (reconnecting) say('Relay connection lost - waiting for results to stay visible...');
+        return;
+      }
       const wisp = window.__hzCurrentWisp || '';
       if (!wisp || !/^wss?:\/\//i.test(wisp)) return;
       const r = await hzRelayAttempt(wisp, { handshakeMs: WISP_HANDSHAKE_MS, egressMs: WISP_EGRESS_MS, egressHost: WISP_EGRESS_HOST, egressPort: WISP_EGRESS_PORT }).promise;
-      if (r && r.ok) {
+      const liveAlive = hzLiveTransportAlive();
+      const log = window.__hzWatchdogLog || (window.__hzWatchdogLog = []);
+      log.push({ t: Date.now(), probeOk: !!(r && r.ok), liveAlive, finish: r && r.finish || '', ms: r && r.ms || 0 });
+      if (log.length > 80) log.shift();
+      if (r && r.ok && liveAlive) {
         watchdogFails = 0;
+        window.__hzWatchdogFails = 0;
         if (reconnecting) { reconnecting = false; hideStatus(); }
         return;
       }
       if (navigator.onLine === false) { reconnecting = true; say('Network offline - waiting for connection...'); return; }
+      if (liveAlive) {
+        reconnecting = true;
+        say('Connection unstable - live transport still open...');
+        setTimeout(() => { runWatchdog(); }, 5000);
+        return;
+      }
       watchdogFails++;
-      if (watchdogFails >= 2) {
+      window.__hzWatchdogFails = watchdogFails;
+      if (watchdogFails >= 3) {
         reconnecting = true;
         say('Relay connection lost - reconnecting...');
-        await saveResumeAndReload();
+        await saveResumeAndReload(null, 'watchdog');
       } else {
         reconnecting = true;
         say('Connection unstable - checking relay...');
@@ -2374,16 +2503,47 @@ async function bootOnce() {
     setTimeout(() => { runWatchdog(); }, 1000);
   });
   setInterval(() => { runWatchdog(); }, 20000);
-  const MEM_LIMIT = 1825361101;
+  const MEM_LIMIT = (() => {
+    const n = Number(opts.memlimit);
+    if (Number.isFinite(n) && n >= 536870912 && n <= 3758096384) return Math.floor(n);
+    const clampBytes = (lowEnd ? 32768 : 65536) * 65536;
+    return lowEnd ? Math.floor(clampBytes * 0.8) : 2147483648;
+  })();
+  window.__hzHeapLimit = MEM_LIMIT;
+  let heapFails = 0;
+  let heapDeferCount = 0;
   setInterval(async () => {
     try {
       if (!gecko || window.__hzStage !== 'ready' || hzNavBusy) return;
       const mod = gecko.mod;
       const bytes = mod && mod.HEAPU8 ? (mod.HEAPU8.buffer ? mod.HEAPU8.buffer.byteLength : mod.HEAPU8.length) : 0;
       window.__hzHeapBytes = bytes;
-      if (!bytes || bytes < MEM_LIMIT) return;
+      if (bytes > (window.__hzHeapPeak || 0)) window.__hzHeapPeak = bytes;
+      if (bytes >= Math.floor(MEM_LIMIT * 0.85)) window.__hzHeapWarn = true;
+      if (!bytes || bytes < MEM_LIMIT) { heapFails = 0; window.__hzMemOver = false; window.__hzHeapFails = 0; return; }
+      window.__hzMemOver = true;
+      heapFails++;
+      window.__hzHeapFails = heapFails;
+      if (heapFails < 2) return;
+      const hardLimit = Math.max(Math.floor(MEM_LIMIT * 1.12), MEM_LIMIT + 268435456);
+      if (bytes < hardLimit) {
+        const benchBusy = await evalProbeVal(gecko, benchRunningExpr, 4000);
+        if (benchBusy === '1' || benchBusy === null) {
+          window.__hzHeapDeferred = true;
+          heapDeferCount++;
+          window.__hzHeapDeferCount = heapDeferCount;
+          return;
+        }
+        const resultShown = await evalProbeVal(gecko, resultShownExpr, 3000);
+        if (resultShown === '1' || resultShown === null) {
+          window.__hzHeapDeferred = true;
+          heapDeferCount++;
+          window.__hzHeapDeferCount = heapDeferCount;
+          return;
+        }
+      }
       say('Page memory limit reached - restarting engine...');
-      await saveResumeAndReload();
+      await saveResumeAndReload(null, 'heap');
     } catch (e) {}
   }, 7000);
 }
