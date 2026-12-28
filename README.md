@@ -24,7 +24,7 @@ Use ?encode=true if the proxy is to be encoded on your site
 ## Quick Deploy
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2FHyperZTeam456%2Fhyperzproxy)
 
-# HyperZGecko 0.2-public alpha
+# HyperZGecko 0.3-public alpha
 
 FireFox WASM improved the engine is in a single file downloadable.
 
