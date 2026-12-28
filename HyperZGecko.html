@@ -1194,39 +1194,41 @@ if(S.adblock)return 'ok';S.adblock=1;if(!S.blocked)S.blocked=[];if(!S.killed)S.k
 const H=['doubleclick.net','googlesyndication.com','googleadservices.com','adservice.google','adnxs.com','adsrvr.org','amazon-adsystem.com','criteo.com','scorecardresearch.com','quantserve.com','moatads.com','adform.net','adcolony.com','applovin.com','unityads.unity3d.com','chartboost.com','inmobi.com','mobfox.com','mopub.com','openx.net','pubmatic.com','rubiconproject.com','smartadserver.com','teads.tv','taboola.com','outbrain.com','zedo.com','adroll.com','bidswitch.net','casalemedia.com','contextweb.com','gumgum.com','media.net','mgid.com','revcontent.com','sharethrough.com','spotxchange.com','yieldmo.com','adsco.re','adsymptotic.com','bannerflow.com','bidr.io','bluekai.com','branch.io','crazyegg.com','crwdcntrl.net','demdex.net','dotomi.com','ensighten.com','exelator.com','eyeota.net','hotjar.com','krxd.net','linksynergy.com','liadm.com','mathtag.com','mxpnl.com','newrelic.com','optimizely.com','quantcast.com','rfihub.com','rlcdn.com','serving-sys.com','tapad.com','tealiumiq.com','triplelift.com','turn.com','undertone.com','w55c.net','yieldlab.net','adhigh.net','adotmob.com','adpone.com','adriver.ru','adskeeper.com','adsnative.com','adtelligent.com','adyard.de','aniview.com','appier.net','btloader.com','buzzoola.com','connatix.com','criteo.net','deepintent.com','districtm.io','e-planning.net','everesttech.net','flashtalking.com','freewheel.tv','gamoshi.com','improvedigital.com','indexww.com','innity.com','insurads.com','invibes.com','kargo.com','luckyorange.com','medianet.com','onetag-sys.com','orbidder.com','playground.xyz','popads.net','popcash.net','propellerads.com','reklamstore.com','rtbhouse.com','sonobi.com','sovrn.com','sundaysky.com','theadex.com','tremorhub.com','vidazoo.com','videoplaza.tv','vidoomy.com','vntsm.com','wonderpush.com'];
 const P=['/pagead/','/pagead2','/ads/','/adserver/','/adframe','/adx/','/prebid','/gpt.js','/pubads','/amp-ad','/popunder','/ad_unit','/adunit','/ads.js','/showad','/getads','/show_ads','/delivery/afr.php','/adv/','/advert/','/banners/ad','/banner468','/banner728'];
 const C=['ad','ads','advert','advertisement','adbanner','ad-container','adbox','ad-frame','ad-slot','adunit','ad_unit','banner-ad','display-ad','google-ad','sponsored-ad','ad-wrapper','adsbox','adsbygoogle','ad-placeholder','adview','dfp-ad','dfp_slot','pub_300x250','pub_728x90'];
-const bl=(u)=>{if(!u)return false;try{const x=new URL(u,location.href);if(x.protocol!=='http:'&&x.protocol!=='https:'&&x.protocol!=='ws:'&&x.protocol!=='wss:')return false;const h=x.hostname;for(let i=0;i<H.length;i++){const d=H[i];if(h===d||h.endsWith('.'+d))return true;}const p=x.pathname;for(let j=0;j<P.length;j++)if(p.indexOf(P[j])>=0)return true;return false;}catch(e){return false;}};
-const blg=(u)=>{const b=bl(u);if(b){try{S.blocked.push(String(u).slice(0,140));if(S.blocked.length>50)S.blocked.shift();}catch(e){}}return b;};
+const push=(a,v)=>{try{a.push(String(v).slice(0,140));if(a.length>50)a.shift();}catch(e){}};
+const bl=(u)=>{if(!u)return false;try{const x=new URL(u,location.href);if(x.protocol!=='http:'&&x.protocol!=='https:'&&x.protocol!=='ws:'&&x.protocol!=='wss:')return false;const h=x.hostname.replace(/\\.+$/,'');if(h===location.hostname.toLowerCase())return false;for(let i=0;i<H.length;i++){const d=H[i];if(h===d||h.endsWith('.'+d))return true;}const p=x.pathname.toLowerCase();for(let j=0;j<P.length;j++)if(p.indexOf(P[j])>=0)return true;return false;}catch(e){return false;}};
+const blg=(u)=>{const b=bl(u);if(b)push(S.blocked,u);return b;};
 const F=/(^|[-_])(ad|ads)[-_]?free([-_.]|$)/;
 const at=(s)=>/^ad(s|vert|vertisement|unit|box|slot|frame|wrap|holder|area|space|label|top|bottom|left|right|big|small|mid|side|inner|outer)[-_.a-z0-9]*$/.test(s)||/(^|[-_])(ad|ads|advert|advertisement)([-_]|$)/.test(s);
 const isAd=(n)=>{if(!n||!n.classList)return false;if(n===document.documentElement||n===document.body||n===document.head)return false;const cl=n.classList,id=(n.id||'').toLowerCase();for(let j=0;j<cl.length;j++)if(F.test(cl[j]))return false;if(id&&F.test(id))return false;for(let i=0;i<C.length;i++)if(cl.contains(C[i]))return true;for(let j=0;j<cl.length;j++)if(at(cl[j]))return true;if(id&&at(id))return true;try{if(n.hasAttribute('data-ad')||n.hasAttribute('data-ad-slot')||n.hasAttribute('data-adunit'))return true;}catch(e){}return false;};
 const G=/^(HTML|BODY|HEAD|MAIN|HEADER|FOOTER|NAV|FORM|ARTICLE|SECTION|VIDEO|AUDIO|CANVAS)$/;
 const alive=()=>!!(document.documentElement&&document.body);
 const kill=(n)=>{try{if(!alive()||!n)return;if(n===document.documentElement||n===document.body||n===document.head)return;if(n.contains&&n.contains(document.body))return;n.remove();}catch(e){}};
-const pn=(n)=>{try{if(!alive()||!n||n.nodeType!==1)return;const tg=n.tagName;if(G.test(tg))return;const __a=isAd(n),__s=!__a&&!!n.src;if(!__a&&!__s)return;if(n.querySelector&&n.querySelector('main, [role="main"], h1'))return;const a=__a||blg(n.src);if(a){try{S.killed.push((tg+'#'+(n.id||'')+'.'+String(n.className||'').slice(0,70)+' src='+String(n.src||'').slice(0,110)).slice(0,210));if(S.killed.length>50)S.killed.shift();}catch(e){}kill(n);}}catch(e){}};
+const pn=(n)=>{try{if(!alive()||!n||n.nodeType!==1)return;const tg=n.tagName;if(G.test(tg))return;const __a=isAd(n),__sv=(tg==='LINK')?n.href:(tg==='OBJECT'?n.data:n.src),__s=!__a&&!!__sv;if(!__a&&!__s)return;if(n.querySelector&&n.querySelector('main, [role="main"], h1'))return;const a=__a||blg(__sv);if(a){push(S.killed,(tg+'#'+(n.id||'')+'.'+String(n.className||'').slice(0,70)+' src='+String(__sv||'').slice(0,110)).slice(0,210));kill(n);}}catch(e){}};
 let pq=[],ss=false;
-const drain=()=>{ss=false;const b=pq;pq=[];if(!alive())return;for(const n of b){try{if(!n||n.nodeType!==1)continue;pn(n);if(n.querySelectorAll)n.querySelectorAll('*').forEach(pn);}catch(e){}}};
+const drain=()=>{ss=false;const b=pq;pq=[];if(!alive())return;const qs=new Set(b);for(const n of b){try{if(!n||n.nodeType!==1)continue;let p=n.parentNode,dup=false;while(p){if(qs.has(p)){dup=true;break;}p=p.parentNode;}if(dup)continue;pn(n);if(n.querySelectorAll)n.querySelectorAll('*').forEach(pn);}catch(e){}}};
 const sched=()=>{if(!ss){ss=true;setTimeout(drain,150);}};
 try{new MutationObserver((ms)=>{if(!alive())return;for(const m of ms){for(const n of m.addedNodes)pq.push(n);}if(pq.length)sched();}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
 const fs2=()=>{try{if(!alive())return;const t=document.getElementsByTagName('*');for(let i=t.length-1;i>=0;i--)pn(t[i]);}catch(e){}};
 setInterval(fs2,60000);
 const of=window.fetch;
-if(of)window.fetch=function(i,init){let hit=false;try{const u=(typeof i==='string')?i:(i&&i.url);hit=blg(u);}catch(e){hit=false;}if(hit){try{return Promise.resolve(new Response(null,{status:204}));}catch(e){try{return Promise.resolve(new Response(null,{status:200}));}catch(e2){}}}return of.apply(this,arguments);};
+if(of)window.fetch=function(i,init){let hit=false;try{const u=(typeof i==='string')?i:(i&&i.url);hit=blg(u);}catch(e){hit=false;}if(hit){return Promise.reject(new TypeError('Failed to fetch'));}return of.apply(this,arguments);};
 const oo=XMLHttpRequest.prototype.open;
 XMLHttpRequest.prototype.open=function(m,u){try{if(blg(u))this.__hzB=1;}catch(e){}return oo.apply(this,arguments);};
 const os=XMLHttpRequest.prototype.send;
-XMLHttpRequest.prototype.send=function(){if(this.__hzB){const self=this;setTimeout(()=>{try{self.dispatchEvent(new ProgressEvent('error'));self.dispatchEvent(new ProgressEvent('loadend'));}catch(e){}},0);return;}return os.apply(this,arguments);};
+XMLHttpRequest.prototype.send=function(){if(this.__hzB){const self=this;setTimeout(()=>{try{Object.defineProperty(self,'readyState',{value:4,configurable:true});}catch(e){}try{Object.defineProperty(self,'status',{value:0,configurable:true});}catch(e){}try{self.dispatchEvent(new Event('readystatechange'));}catch(e){}try{self.dispatchEvent(new ProgressEvent('error'));}catch(e){}try{self.dispatchEvent(new ProgressEvent('loadend'));}catch(e){}},0);return;}return os.apply(this,arguments);};
 if(navigator.sendBeacon){const ob=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(u,d){try{if(blg(u))return true;}catch(e){}return ob(u,d);};}
 const OW=window.WebSocket;
 if(OW){const NW=function(u,p){try{if(blg(u))u='ws://127.0.0.1:9';}catch(e){}return p===undefined?new OW(u):new OW(u,p);};NW.prototype=OW.prototype;NW.CONNECTING=0;NW.OPEN=1;NW.CLOSING=2;NW.CLOSED=3;window.WebSocket=NW;}
 const OOpen=window.open;
 window.open=function(u){try{if(blg(u))return null;}catch(e){}return typeof OOpen==='function'?OOpen.apply(window,arguments):null;};
-const od=Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,'src');
-if(od&&od.set)Object.defineProperty(HTMLIFrameElement.prototype,'src',{configurable:true,enumerable:od.enumerable,get:od.get,set(v){if(blg(v))return;return od.set.call(this,v);}});
+const ws=(Ctor,prop)=>{try{const d=Object.getOwnPropertyDescriptor(Ctor.prototype,prop);if(!d||!d.set)return;Object.defineProperty(Ctor.prototype,prop,{configurable:true,enumerable:d.enumerable,get:d.get,set(v){try{if(blg(v))return;}catch(e){}return d.set.call(this,v);}});}catch(e){}};
+ws(HTMLIFrameElement,'src');ws(HTMLImageElement,'src');ws(HTMLScriptElement,'src');ws(HTMLLinkElement,'href');ws(HTMLMediaElement,'src');ws(HTMLSourceElement,'src');ws(HTMLEmbedElement,'src');ws(HTMLObjectElement,'data');
 const oa=Element.prototype.setAttribute;
-Element.prototype.setAttribute=function(n,v){try{if((n==='src'||n==='href'||n==='data')&&blg(v))return;}catch(e){}return oa.call(this,n,v);};
+Element.prototype.setAttribute=function(n,v){try{const ln=String(n).toLowerCase();if((ln==='src'||ln==='href'||ln==='data')&&blg(v))return;}catch(e){}return oa.call(this,n,v);};
 return 'ok';
 })()
 `;
+
 const permsJs = `
 (() => {
   const P = navigator.permissions;
@@ -1460,67 +1462,99 @@ const popupBridgeJs = `
     if (!document.getElementById('hz-popup-bridge-css')) {
       const css = document.createElement('style');
       css.id = 'hz-popup-bridge-css';
-      css.textContent = '#hzSelList{position:absolute;z-index:2147483646;background:#202124;color:#fff;border-radius:8px;box-shadow:0 6px 30px rgba(0,0,0,.55);font:15px system-ui,sans-serif;max-height:320px;overflow:auto;min-width:120px}#hzSelList .hz-opt{padding:9px 16px;cursor:pointer;white-space:nowrap}#hzSelList .hz-opt:hover,#hzSelList .hz-opt.hz-hl{background:#0b57d0}';
+      css.textContent = '#hzSelList{position:fixed;z-index:2147483646;background:#202124;color:#fff;border-radius:8px;box-shadow:0 6px 30px rgba(0,0,0,.55);font:15px system-ui,sans-serif;max-height:320px;overflow:auto;min-width:120px;box-sizing:border-box}#hzSelList .hz-opt{padding:9px 16px;cursor:pointer;white-space:nowrap}#hzSelList .hz-opt:hover,#hzSelList .hz-opt.hz-hl{background:#0b57d0}#hzSelList .hz-opt.hz-dis{opacity:.45;cursor:default;background:transparent}#hzSelList .hz-grp{padding:6px 16px 2px;font-size:12px;opacity:.65;cursor:default}';
       (document.head || document.documentElement).appendChild(css);
     }
   } catch (e) {}
   window.alert = function (msg) { try { console.log('[hz-alert] ' + String(msg)); } catch (e) {} };
   window.confirm = function (msg) { return false; };
   window.prompt = function (msg, def) { return null; };
-  window.open = function (url) {
-    try {
-      const u = url ? String(url) : '';
-      if (!u || u === 'about:blank') {
-        const stub = { closed: false, opener: window, name: '', location: { href: 'about:blank' }, close() { stub.closed = true; }, focus() {}, blur() {}, postMessage() {}, addEventListener() {}, removeEventListener() {} };
-        return stub;
-      }
-    } catch (e) {}
-    return null;
+  const mkWin = function (u, name) {
+    const ls = {};
+    const doc = { readyState: 'complete', title: '', cookie: '', body: { appendChild() {}, removeChild() {}, style: {} }, head: { appendChild() {} }, documentElement: { style: {} }, createElement() { return { style: {}, setAttribute() {}, appendChild() {}, addEventListener() {} }; }, getElementById() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; }, addEventListener() {}, removeEventListener() {}, write() {}, writeln() {}, open() {}, close() {} };
+    const loc = { href: u || 'about:blank', assign(v) { this.href = String(v); }, replace(v) { this.href = String(v); }, reload() {}, toString() { return this.href; } };
+    const win = { closed: false, opener: window, name: name || '', location: loc, document: doc, innerWidth: 800, innerHeight: 600, addEventListener(t, f) { (ls[t] = ls[t] || []).push(f); }, removeEventListener(t, f) { const a = ls[t] || []; const i = a.indexOf(f); if (i >= 0) a.splice(i, 1); }, dispatchEvent(ev) { const a = (ls[ev && ev.type] || []).slice(); for (const f of a) { try { f.call(win, ev); } catch (e) {} } return true; }, postMessage(data, origin) { setTimeout(() => { const ev = { type: 'message', data: data, origin: origin || location.origin || '*', source: win, ports: [] }; try { window.dispatchEvent(new MessageEvent('message', ev)); } catch (e) { try { const e2 = new Event('message'); e2.data = data; e2.origin = origin || '*'; window.dispatchEvent(e2); } catch (e3) {} } }, 0); }, focus() {}, blur() {}, close() { win.closed = true; }, print() {}, moveTo() {}, resizeTo() {}, scrollTo() {} };
+    win.self = win; win.window = win; win.top = win; win.parent = win; win.frames = win;
+    doc.defaultView = win;
+    doc.location = loc;
+    return win;
+  };
+  window.open = function (url, name) {
+    try { return mkWin(url ? String(url) : 'about:blank', name ? String(name) : ''); } catch (e) { return null; }
   };
   let closeLists = function () {};
-  function enhance(sel) {
-    if (sel.__hzEnhanced || sel.multiple || sel.disabled) return;
-    sel.__hzEnhanced = 1;
-    sel.addEventListener('mousedown', (e) => {
-      e.preventDefault(); e.stopPropagation();
-      closeLists();
-      const r = sel.getBoundingClientRect();
-      const list = document.createElement('div'); list.id = 'hzSelList';
-      list.style.left = r.left + 'px'; list.style.top = (r.bottom + 2) + 'px'; list.style.minWidth = r.width + 'px';
-      let hl = sel.selectedIndex || 0;
-      const opts = Array.from(sel.options);
-      opts.forEach((o, idx) => {
-        const d = document.createElement('div');
-        d.className = 'hz-opt' + (idx === hl ? ' hz-hl' : '');
-        d.textContent = o.text;
-        d.onclick = () => { sel.selectedIndex = idx; sel.dispatchEvent(new Event('input', { bubbles: true })); sel.dispatchEvent(new Event('change', { bubbles: true })); closeLists(); sel.focus(); };
-        list.appendChild(d);
-      });
-      (document.body || document.documentElement).appendChild(list);
-      const onDoc = (ev) => { if (!list.contains(ev.target) && ev.target !== sel) { closeLists(); document.removeEventListener('mousedown', onDoc, true); } };
-      closeLists = () => { try { const all = document.querySelectorAll('#hzSelList'); all.forEach((x) => x.remove()); } catch (err) {} document.removeEventListener('mousedown', onDoc, true); };
-      list.tabIndex = -1;
-      list.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowDown') { hl = Math.min(hl + 1, opts.length - 1); }
-        else if (e.key === 'ArrowUp') { hl = Math.max(hl - 1, 0); }
-        else if (e.key === 'Enter') { sel.selectedIndex = hl; sel.dispatchEvent(new Event('input', { bubbles: true })); sel.dispatchEvent(new Event('change', { bubbles: true })); closeLists(); e.preventDefault(); return; }
-        else if (e.key === 'Escape') { closeLists(); e.preventDefault(); return; }
-        else return;
-        e.preventDefault();
-        Array.from(list.children).forEach((c, i) => c.className = 'hz-opt' + (i === hl ? ' hz-hl' : ''));
-        if (opts[hl]) list.children[hl].scrollIntoView({ block: 'nearest' });
-      });
-      try { list.focus(); } catch (err) {}
-      setTimeout(() => document.addEventListener('mousedown', onDoc, true), 0);
-    }, true);
+  function openList(sel) {
+    closeLists();
+    try { sel.focus({ preventScroll: true }); } catch (er) { try { sel.focus(); } catch (er2) {} }
+    const r = sel.getBoundingClientRect();
+    const list = document.createElement('div'); list.id = 'hzSelList'; list.__hzFor = sel;
+    list.style.left = Math.max(4, r.left) + 'px';
+    list.style.top = (r.bottom + 2) + 'px';
+    list.style.minWidth = Math.max(120, r.width) + 'px';
+    const opts = Array.from(sel.options);
+    const rows = [];
+    let curGroup = null, hl = 0;
+    opts.forEach((o, idx) => {
+      const parent = o.parentNode;
+      if (parent && parent.tagName === 'OPTGROUP' && parent !== curGroup) {
+        curGroup = parent;
+        const g = document.createElement('div'); g.className = 'hz-grp'; g.textContent = parent.label || ''; list.appendChild(g);
+      }
+      const d = document.createElement('div');
+      const dis = !!(o.disabled || (parent && parent.tagName === 'OPTGROUP' && parent.disabled));
+      d.className = 'hz-opt' + (idx === sel.selectedIndex ? ' hz-hl' : '') + (dis ? ' hz-dis' : '');
+      d.textContent = o.text;
+      rows.push({ el: d, idx, dis });
+      if (idx === sel.selectedIndex) hl = rows.length - 1;
+      d.addEventListener('click', (ev) => { ev.stopPropagation(); if (!dis) pick(idx); });
+      list.appendChild(d);
+    });
+    function paint() { rows.forEach((x, i) => { x.el.classList.toggle('hz-hl', i === hl); }); const el = rows[hl] && rows[hl].el; if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }); }
+    function pick(idx) { const o = opts[idx]; if (!o || o.disabled) return; const changed = sel.selectedIndex !== idx; sel.selectedIndex = idx; closeLists(); try { sel.focus({ preventScroll: true }); } catch (er) { try { sel.focus(); } catch (er2) {} } if (changed) { sel.dispatchEvent(new Event('input', { bubbles: true })); sel.dispatchEvent(new Event('change', { bubbles: true })); } }
+    (document.body || document.documentElement).appendChild(list);
+    function place() {
+      const r2 = sel.getBoundingClientRect();
+      const lh = list.offsetHeight || 0, lw = list.offsetWidth || 0;
+      const vh2 = window.innerHeight || 768, vw2 = window.innerWidth || 1024;
+      let top2 = r2.bottom + 2;
+      if (top2 + lh > vh2 - 4 && r2.top - lh - 2 >= 4) top2 = r2.top - lh - 2;
+      top2 = Math.max(4, Math.min(top2, Math.max(4, vh2 - lh - 4)));
+      const left2 = Math.max(4, Math.min(r2.left, Math.max(4, vw2 - lw - 4)));
+      list.style.top = top2 + 'px'; list.style.left = left2 + 'px';
+    }
+    place();
+    const onDoc = (ev) => { if (!list.contains(ev.target) && ev.target !== sel) closeLists(); };
+    const onScroll = (ev) => { const t = ev && ev.target; if (t && (t === list || (list.contains && list.contains(t)))) return; if (!sel.parentNode) { closeLists(); return; } place(); };
+    const onKey = (ev) => {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault(); ev.stopPropagation();
+        let n = hl;
+        for (let k = 0; k < rows.length; k++) { n = ev.key === 'ArrowDown' ? n + 1 : n - 1; if (n >= 0 && n < rows.length && !rows[n].dis) { hl = n; paint(); break; } }
+      } else if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); if (rows[hl] && !rows[hl].dis) pick(rows[hl].idx); }
+      else if (ev.key === 'Escape' || ev.key === 'Tab') { ev.preventDefault(); ev.stopPropagation(); closeLists(); try { sel.focus({ preventScroll: true }); } catch (er) { try { sel.focus(); } catch (er2) {} } }
+    };
+    const finish = () => { document.removeEventListener('mousedown', onDoc, true); window.removeEventListener('keydown', onKey, true); window.removeEventListener('scroll', onScroll, true); window.removeEventListener('resize', onScroll, true); };
+    closeLists = () => { try { document.querySelectorAll('#hzSelList').forEach((x) => x.remove()); } catch (err) {} finish(); };
+    document.addEventListener('mousedown', onDoc, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onScroll, true);
+    paint();
   }
-  function scanNode(node) { try { if (!node || node.nodeType !== 1) return; if (node.tagName === 'SELECT') enhance(node); if (node.querySelectorAll) node.querySelectorAll('select').forEach(enhance); } catch (e) {} }
-  function scan() { try { document.querySelectorAll('select').forEach(enhance); } catch (e) {} }
-  try { new MutationObserver((muts) => { for (const m of muts) { if (!m.addedNodes || !m.addedNodes.length) continue; for (const n of m.addedNodes) scanNode(n); } }).observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
-  scan();
+  document.addEventListener('mousedown', function (e) {
+    try {
+      const t = e.target && e.target.closest ? e.target.closest('select') : (e.target && e.target.tagName === 'SELECT' ? e.target : null);
+      if (!t || t.multiple || t.disabled || t.size > 1) return;
+      const openEl = document.getElementById('hzSelList');
+      const wasOpen = !!(openEl && openEl.__hzFor === t);
+      if (wasOpen) { closeLists(); e.preventDefault(); e.stopPropagation(); return; }
+      if (openList(t)) { e.preventDefault(); e.stopPropagation(); }
+    } catch (err) {}
+  }, true);
   return 'ok';
 })()
 `;
+
 const hzInjectScripts = [
   ['inputFix', inputFixJs],
   ['visFix', visFixJs],
@@ -1886,7 +1920,9 @@ async function bootOnce() {
     const vh = Math.max(240, window.innerHeight);
     const minW = wantGpu ? 320 : 850;
     const minH = wantGpu ? 240 : 650;
-    return { w: Math.max(minW, Math.round(vw * s)), h: Math.max(minH, Math.round(vh * s)) };
+    const w0 = Math.max(1, Math.round(vw * s)), h0 = Math.max(1, Math.round(vh * s));
+    const k = Math.max(1, minW / w0, minH / h0);
+    return { w: Math.ceil(w0 * k), h: Math.ceil(h0 * k) };
   };
   const evalProbeVal = async (gecko, expr, ms) => {
     try {
@@ -2163,10 +2199,17 @@ async function bootOnce() {
   bootRetryDelay = 0;
   mark('hz:engine-ready');
   const d0 = computeDims();
-  let lastW = d0.w, lastH = d0.h, lastResize = 0;
+  let lastW = d0.w, lastH = d0.h, lastResize = 0, resizeRetryTimer = null;
   const applyDynRes = (force) => {
     const now = performance.now();
-    if (!force && now - lastResize < 1500) return;
+    if (!force && now - lastResize < 1500) {
+      if (!resizeRetryTimer) {
+        const wait = Math.max(50, 1550 - (now - lastResize));
+        resizeRetryTimer = setTimeout(() => { resizeRetryTimer = null; applyDynRes(false); }, wait);
+      }
+      return;
+    }
+    if (resizeRetryTimer) { clearTimeout(resizeRetryTimer); resizeRetryTimer = null; }
     lastResize = now;
     const d = computeDims();
     if (d.w === lastW && d.h === lastH) return;
@@ -2189,16 +2232,19 @@ async function bootOnce() {
     if (performance.now() - t0 < 10000) return;
     const now = performance.now();
     if (now - lastScaleChange < 3000) return;
+    const lowFloor = Math.min(userScale, 0.5);
     if (fps < 58) {
       lowFrames++; highFrames = 0;
       if (lowFrames >= 3) {
         lowFrames = 0; lastScaleChange = now;
-        window.__hzDynScale = Math.max(0.5, window.__hzDynScale - 0.1);
-        applyDynRes(true);
+        if (window.__hzDynScale > lowFloor) {
+          window.__hzDynScale = Math.max(lowFloor, window.__hzDynScale - 0.1);
+          applyDynRes(true);
+        }
       }
-    } else if (fps > 90 && window.__hzDynScale < userScale) {
+    } else if (fps >= 58 && window.__hzDynScale < userScale) {
       highFrames++; lowFrames = 0;
-      if (highFrames >= 5) {
+      if (highFrames >= 8) {
         highFrames = 0; lastScaleChange = now;
         window.__hzDynScale = Math.min(userScale, window.__hzDynScale + 0.05);
         applyDynRes(true);
