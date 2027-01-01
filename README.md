@@ -1,4 +1,4 @@
-# HyperZProxy 0.7-Beta
+# HyperZProxy Release 1.0
 
 A advanced public proxy for bypassing work/cors restrictions on websites.
 

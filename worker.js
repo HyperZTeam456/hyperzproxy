@@ -4,7 +4,7 @@ var HZP = {
   CACHE_ASSETS: true,
   COOKIE_ISOLATION: true,
   CROSS_ORIGIN_ISOLATION: true,
-  CLIENT_VERSION: 137,
+  CLIENT_VERSION: 144,
   ENGINE_HOST: '',
   FORCE_REMOTE: false,
   UA: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0'
@@ -12,8 +12,8 @@ var HZP = {
 
 var HIDDEN_ATTR = 'hz-attr-';
 var HZP_CLIENT_PATH = '/__hzp/client.js';
-var HZP_COOKIE_HEADER_MAX = 8192;
-var HZP_HEADER_BUDGET = 7000;
+var HZP_COOKIE_HEADER_MAX = 16384;
+var HZP_HEADER_BUDGET = 16000;
 
 var HZP_ASSET_CACHE = new Map();
 var HZP_ASSET_CACHE_MAX_ENTRIES = 128;
@@ -22,6 +22,106 @@ var HZP_ASSET_CACHE_BYTES = 0;
 var HZP_DISCORD_LOGIN_INSTANCES = new Map();
 var HZP_SELF_REDIRECT_HOPS = new Map();
 var HZP_SELF_REDIRECT_MAX = 5;
+var HZP_LOG_RING = [];
+var HZP_LOG_MAX = 200;
+var HZP_LOG_SEQ = 0;
+
+function hzpRedactText(value, max) {
+  var s = String(value == null ? '' : value);
+  s = s.replace(/((?:^|[?&;\s])(?:access_token|id_token|refresh_token|sessionid|session_id|token|ticket|code|secret|session|jwt|auth|authorization|key|password|passwd|otp|mfa|sig|signature|sso|assertion|csrf|csrf_token|state|nonce)=)[^&\s;]*/gi, '$1[redacted]');
+  s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+\/-]+=*/gi, '$1[redacted]');
+  s = s.replace(/\s+/g, ' ').trim();
+  var limit = max || 200;
+  if (s.length > limit) s = s.slice(0, limit) + '...';
+  return s;
+}
+
+function hzpRedactQuery(search) {
+  var raw = String(search || '');
+  if (!raw) return '';
+  if (raw.charAt(0) === '?') raw = raw.slice(1);
+  if (!raw) return '';
+  return raw.split('&').map(function (part) {
+    var eq = part.indexOf('=');
+    if (eq < 0) return part;
+    var key = part.slice(0, eq);
+    if (/^(?:access_token|id_token|refresh_token|sessionid|session_id|token|ticket|code|secret|session|jwt|auth|authorization|key|password|passwd|otp|mfa|sig|signature|sso|assertion|csrf|csrf_token|state|nonce|client_secret|assertion)$/i.test(key)) return key + '=[redacted]';
+    return part;
+  }).join('&').slice(0, 220);
+}
+
+function hzpLog(level, event, fields) {
+  var entry = { t: Date.now(), seq: ++HZP_LOG_SEQ, level: String(level || 'info'), event: String(event || '') };
+  if (fields && typeof fields === 'object') {
+    Object.keys(fields).forEach(function (k) {
+      if (k === 'console') return;
+      var v = fields[k];
+      if (v == null || v === '') return;
+      if (typeof v === 'string') entry[k] = hzpRedactText(v, k === 'path' || k === 'url' || k === 'location' ? 220 : 180);
+      else if (typeof v === 'number' || typeof v === 'boolean') entry[k] = v;
+      else if (Array.isArray(v)) entry[k] = v.slice(0, 16).map(function (x) { return typeof x === 'string' ? hzpRedactText(x, 90) : x; });
+      else entry[k] = hzpRedactText(JSON.stringify(v), 200);
+    });
+  }
+  HZP_LOG_RING.push(entry);
+  if (HZP_LOG_RING.length > HZP_LOG_MAX) HZP_LOG_RING.splice(0, HZP_LOG_RING.length - HZP_LOG_MAX);
+  if (level === 'error' || level === 'warn') {
+    try { console[level === 'error' ? 'error' : 'warn']('[hzp ' + entry.event + ']', JSON.stringify(entry)); } catch (e) {}
+  } else if (fields && fields.console === true) {
+    try { console.log('[hzp ' + entry.event + ']', JSON.stringify(entry)); } catch (e2) {}
+  }
+  return entry;
+}
+
+function hzpLogSnapshot(limit) {
+  var max = Number(limit) > 0 ? Math.min(Number(limit), HZP_LOG_MAX) : HZP_LOG_MAX;
+  return HZP_LOG_RING.slice(-max);
+}
+
+function hzpReqStart(request, targetURLObject, navDest) {
+  var path = targetURLObject.pathname || '/';
+  return {
+    t: Date.now(),
+    method: request.method,
+    host: String(targetURLObject.hostname || ''),
+    path: path.length > 140 ? path.slice(0, 140) + '...' : path,
+    query: targetURLObject.search || '',
+    dest: navDest || 'empty',
+    mode: String(request.headers.get('sec-fetch-mode') || '')
+  };
+}
+
+function hzpLogResponse(ctx, status, decision, extra) {
+  if (!ctx) return;
+  var dest = String(ctx.dest || 'empty').toLowerCase();
+  var assetDest = dest === 'image' || dest === 'font' || dest === 'style' || dest === 'script' || dest === 'audio' || dest === 'video' || dest === 'track' || dest === 'manifest';
+  if (assetDest && status < 400) return;
+  var fields = {
+    method: ctx.method,
+    host: ctx.host,
+    path: ctx.path,
+    query: hzpRedactQuery(ctx.query),
+    dest: ctx.dest,
+    status: status,
+    decision: decision,
+    ms: Math.max(0, Date.now() - ctx.t),
+    console: !assetDest
+  };
+  if (extra) Object.keys(extra).forEach(function (k) { if (extra[k] != null && extra[k] !== '') fields[k] = extra[k]; });
+  if (status >= 500) hzpLog('error', 'response', fields);
+  else if (status >= 400) hzpLog('warn', 'response', fields);
+  else hzpLog('info', 'response', fields);
+}
+
+function hzpLogCountCookies(headers) {
+  try {
+    if (!headers) return 0;
+    var list = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
+    if (list && list.length) return list.length;
+    var single = headers.get ? headers.get('set-cookie') : '';
+    return single ? 1 : 0;
+  } catch (e) { return 0; }
+}
 
 function hzpDiscordAuthFingerprint(bytes) {
   var view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -103,14 +203,14 @@ async function hzpNavDispatcher() {
           if (Array.isArray(headers)) {
             for (var i = 0; i < headers.length; i += 2) {
               var name = String(headers[i]).toLowerCase();
-              if (name === 'sec-fetch-mode') { headers[i + 1] = 'navigate'; foundMode = true; }
+              if (name === 'sec-fetch-mode') { foundMode = true; }
               else if (name === 'x-hzp-nav') { headers.splice(i, 2); i -= 2; }
             }
             if (!foundMode) headers.push('sec-fetch-mode', 'navigate');
           } else if (headers && typeof headers === 'object') {
             Object.keys(headers).forEach(function (key) {
               var lower = key.toLowerCase();
-              if (lower === 'sec-fetch-mode') { headers[key] = 'navigate'; foundMode = true; }
+              if (lower === 'sec-fetch-mode') { foundMode = true; }
               else if (lower === 'x-hzp-nav') delete headers[key];
             });
             if (!foundMode) headers['sec-fetch-mode'] = 'navigate';
@@ -198,7 +298,7 @@ function hzpSwLocalPath(p) {
   if (p === '/sw.js' || p === '/HyperZWeb-sw.js' || p === '/__hz_sw.js') return true;
   if (p.indexOf('/https://') === 0 || p.indexOf('/http://') === 0) return true;
   if (p.indexOf('/proxy/') === 0 || p.indexOf('/ws/') === 0 || p.indexOf('/wss/') === 0) return true;
-  if (p === '/HyperZProxy.js' || p === '/worker.js' || p === '/favicon.ico') return true;
+  if (p === '/worker.js' || p === '/favicon.ico') return true;
   if (p.indexOf('/HyperZProxy') === 0 || p.indexOf('/HyperZWeb') === 0 || p.indexOf('/HyperZHub') === 0) return true;
   if (p.indexOf('/HyperZChat') === 0 || p.indexOf('/HyperZMail') === 0 || p.indexOf('/HyperZMedia') === 0) return true;
   if (p.indexOf('/HyperZOS') === 0 || p.indexOf('/HyperZAI') === 0 || p.indexOf('/HyperZCDN') === 0) return true;
@@ -259,7 +359,7 @@ function hzpSwMapBare(u, target) {
 }
 
 function hzpSwProxyUrl(target) {
-  return '/?' + encodeURI(String(target)).replace(/&/g, '%26').replace(/#/g, '%23').replace(/\+/g, '%2B') + '&encode=false';
+  return '/?' + encodeURI(String(target)).replace(/&/g, '%26').replace(/#/g, '%23').replace(/\\+/g, '%2B') + '&encode=false';
 }
 
 function hzpSwCoi(response) {
@@ -583,13 +683,15 @@ function parseUniversalURL(pathname, search, hash) {
   var ws = /^(wss?)\/([a-z0-9.\-\[\]]+:?\d*)/i.exec(targetPath);
   if (ws) return ws[1] + '://' + ws[2] + targetPath.slice(ws[0].length) + search + hash;
 
-  var url;
-  try {
-    var decoded = decodeURIComponent(targetPath);
-    if (decoded.indexOf('://') !== -1) return decoded + search + hash;
-    url = decoded;
-  } catch (e) { url = targetPath; }
-  if (url.indexOf('http://') === 0 || url.indexOf('https://') === 0) return url + search + hash;
+  var url = targetPath;
+  if (targetPath.indexOf('://') === -1) {
+    try {
+      var decoded = decodeURIComponent(targetPath);
+      if (decoded.indexOf('://') !== -1) return decoded + search + hash;
+      url = decoded;
+    } catch (e) { url = targetPath; }
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return url + search + hash;
   return 'https://' + url + search + hash;
 }
 function isProxiedPath(p) {
@@ -642,20 +744,18 @@ function refererRecovery(request) {
 }
 
 
+function hzpContentTypeEssences(ct) {
+  if (!ct) return [];
+  return String(ct).toLowerCase().split(',').map(function (part) { return part.split(';')[0].trim(); }).filter(function (part) { return !!part; });
+}
 function isJsContentType(ct) {
-  if (!ct) return false;
-  var essence = ct.toLowerCase().split(';')[0].trim();
-  return /ecmascript|jscript|livescript|javascript/.test(essence);
+  return hzpContentTypeEssences(ct).some(function (e) { return /ecmascript|jscript|livescript|javascript/.test(e); });
 }
 function isHtmlContentType(ct) {
-  if (!ct) return false;
-  var e = ct.toLowerCase().split(';')[0].trim();
-  return e === 'text/html' || e === 'application/xhtml+xml' || e === '';
+  return hzpContentTypeEssences(ct).some(function (e) { return e === 'text/html' || e === 'application/xhtml+xml'; });
 }
 function isCssContentType(ct) {
-  if (!ct) return false;
-  var e = ct.toLowerCase().split(';')[0].trim();
-  return e === 'text/css' || /\+css$/.test(e);
+  return hzpContentTypeEssences(ct).some(function (e) { return e === 'text/css' || /\+css$/.test(e); });
 }
 function isJsonBodyText(text) {
   var t = String(text == null ? '' : text).replace(/^\uFEFF/, '').trim();
@@ -987,23 +1087,24 @@ function computeCodeRanges(js) {
     if (nx >= n) { i = n; break; }
     if (nx > i) noteRun(nx);
     if (stack.length > 1 && nx > i) {
-      var run = js.slice(i, nx);
-      var opens = 0, closes = 0, p2 = 0;
-      while ((p2 = run.indexOf('{', p2)) !== -1) { opens++; p2++; }
-      p2 = 0;
-      while ((p2 = run.indexOf('}', p2)) !== -1) { closes++; p2++; }
-      if (closes > opens + brace[brace.length - 1]) {
-        var need = brace[brace.length - 1] + opens + 1;
-        var pos = -1, seen = 0, q = i;
-        while (q < nx) { if (js[q] === '}') { seen++; if (seen === need) { pos = q; break; } } q++; }
-        if (pos !== -1) {
-          close(pos);
-          stack.pop(); brace.pop();
-          i = pos + 1;
-          continue;
+      var depth = brace[brace.length - 1];
+      var closedAt = -1;
+      for (var q = i; q < nx; q++) {
+        var rc = js.charCodeAt(q);
+        if (rc === 123) depth++;
+        else if (rc === 125) {
+          depth--;
+          if (depth < 0) { closedAt = q; break; }
         }
       }
-      brace[brace.length - 1] = brace[brace.length - 1] + opens - closes;
+      if (closedAt !== -1) {
+        close(closedAt);
+        stack.pop();
+        brace.pop();
+        i = closedAt + 1;
+        continue;
+      }
+      brace[brace.length - 1] = depth;
     }
     var c2 = js[nx];
     if (c2 === "'" || c2 === '"') { i = nx; scanString(c2); continue; }
@@ -1106,21 +1207,17 @@ function verHref(href) {
 }
 function isLoopbackHost(h) {
   h = String(h || '').toLowerCase();
-  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+  return h === 'localhost' || h === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(h);
 }
 function engineOriginFor(proxyOrigin) {
   try {
-    var po = new URL(proxyOrigin || 'http://127.0.0.1:8800');
+    var po = new URL(proxyOrigin || 'https://proxy.invalid');
     var pn = String(po.hostname || '').toLowerCase();
-    var eh = null;
-    if (!HZP.FORCE_REMOTE && isLoopbackHost(pn)) {
-      eh = pn === 'localhost' ? '127.0.0.1' : 'localhost';
-    } else {
-      var ceh = String(HZP.ENGINE_HOST || '').toLowerCase();
-      if (!ceh || ceh === pn) return null;
-      eh = ceh;
-    }
-    return po.protocol + '//' + eh + (eh.indexOf(':') !== -1 ? '' : ':' + (po.port || (po.protocol === 'https:' ? '443' : '80')));
+    var ceh = String(HZP.ENGINE_HOST || '').toLowerCase();
+    if (!ceh || ceh === pn) return null;
+    var engineUrl = new URL(po.protocol + '//' + (ceh.indexOf(':') !== -1 ? '[' + ceh + ']' : ceh) + (po.port ? ':' + po.port : ''));
+    if (engineUrl.origin === po.origin) return null;
+    return engineUrl.origin;
   } catch (e) {}
   return null;
 }
@@ -1155,10 +1252,16 @@ function jsProxyUrl(url, quote, realBase, proxyOrigin) {
     return quote + jsUrl + quote;
   } catch (e) { return quote + url + quote; }
 }
+function hzpWsProxyBase(proxyOrigin) {
+  var base = String(proxyOrigin || '').replace(/\/+$/, '');
+  if (/^https:\/\//i.test(base)) return 'wss://' + base.slice(8);
+  if (/^http:\/\//i.test(base)) return 'ws://' + base.slice(7);
+  return base;
+}
 function jsWsProxyUrl(url, quote, proxyOrigin, realBase) {
   try {
     var abs = new URL(url);
-    var href = makeProxyUrl(abs.href, false, proxyOrigin);
+    var href = makeProxyUrl(abs.href, false, hzpWsProxyBase(proxyOrigin));
     try {
       var ro = new URL(realBase).origin;
       if (ro) href = addQueryParam(href, '__hzpo=' + encodeURIComponent(ro));
@@ -1175,8 +1278,11 @@ var HZ_LOCAL_CACHE = { js: null, v: false };
 function hzJsHasLocalLocation(js) {
   try {
     if (HZ_LOCAL_CACHE.js === js) return HZ_LOCAL_CACHE.v;
-    var v = /(?:\bvar|\blet|\bconst)\s+[^;]*\blocation\b/.test(js) ||
+    var v = /(?:\bvar|\blet|\bconst)\s+location\b/.test(js) ||
+      /(?:\bvar|\blet|\bconst)\s+[^;\n]*,\s*location\b(?=\s*(?:=|,|;))/.test(js) ||
+      /(?:\bvar|\blet|\bconst)\s*[{[,][^;=\n]*\blocation\b/.test(js) ||
       /\bfunction\b[^(]*\([^)]*\blocation\b/.test(js) ||
+      /(?:^|[\n;{},])\s*(?:(?:static|async|get|set|public|private|protected|override)\s+)*[A-Za-z_$][\w$]*\s*\([^()]*\blocation\b[^()]*\)\s*\{/.test(js) ||
       /\([^)]*\blocation\b[^)]*\)\s*=>/.test(js) ||
       /\bcatch\s*\(\s*location\b/.test(js);
     HZ_LOCAL_CACHE = { js: js, v: v };
@@ -1237,12 +1343,22 @@ var JS_PATTERNS = [
   },
   {
     pre: false,
-    re: /(?<![\w$])((?:(?!(?:return|typeof|new|delete|void|await|yield|in|of|instanceof|case|else|do|throw|function|class|const|let|var|if|for|while|switch|catch|with|try|finally|super|import|export|default|extends|break|continue|debugger|false|true|null|undefined)\b)[A-Za-z_$][\w$]*|\(\s*[^\s()][^()]*\)|this)(?:(?:\?\.|\.)\s*[A-Za-z_$][\w$]*|\[[^\]]*\]|\([^()]*\))*)\.location(?![\w$])(?!\s*(?:=[^=]|[+\-\*/%]=|\+\+|--))(?!\s*(?:&&=|\|\|=|\?\?=))(?!\s*[\]}]\s*=)(?!\s+(?:in|of)\b)/g,
+    re: /(?<![\w$.#])((?:(?!(?:return|typeof|new|delete|void|await|yield|in|of|instanceof|case|else|do|throw|function|class|const|let|var|if|for|while|switch|catch|with|try|finally|super|import|export|default|extends|break|continue|debugger|false|true|null|undefined)\b)[A-Za-z_$][\w$]*|\(\s*[^\s()][^()]*\)|this)(?:(?:\?\.|\.)\s*[#A-Za-z_$][\w$]*|\[[^\]]*\]|\([^()]*\))*)\.location(?![\w$])(?!\s*(?:=[^=]|[+\-\*/%]=|\+\+|--))(?!\s*(?:&&=|\|\|=|\?\?=))(?!\s*[\]}]\s*=)(?!\s+(?:in|of)\b)/g,
     make: function (m, chain) { return '(globalThis.__hzpLocFor?globalThis.__hzpLocFor(' + chain + '):(' + chain + '&&' + chain + '.location))'; }
   },
   {
     pre: false,
-    re: /((?:window\.|document\.|self\.|top\.|parent\.)?(?:location|documentURL)\.?(?:href)?)\s*=\s*(["'])([^"'\s]+)\2/g,
+    re: /((?:window|document|self|top|parent)\.(?:location|documentURL)(?:\.href)?)\s*=\s*(["'])([^"'\s]+)\2(?=\s*(?:;|:|\n|\r|\}|$))/g,
+    make: function (m, lhs, q, u, rb, po) { return lhs + ' = ' + jsProxyUrl(u, q, rb, po); }
+  },
+  {
+    pre: false,
+    re: /((?:window|document|self|top|parent)\.(?:location|documentURL)(?:\.href)?)\s*=(?!=|>)\s*([A-Za-z_$][\w$]*(?:\s*(?:\?\.|\.)\s*[A-Za-z_$][\w$]*|\[[^\]\n;]+\])*)/g,
+    make: function (m, lhs, rhs) { return lhs + ' = __hzNav(' + rhs + ')'; }
+  },
+  {
+    pre: false,
+    re: /(?<![\w$.#])((?:location|documentURL)(?:\.href)?)\s*=\s*(["'])([^"'\s]+)\2(?=\s*(?:;|:|\n|\r|\}|$))/g,
     make: function (m, lhs, q, u, rb, po) { return lhs + ' = ' + jsProxyUrl(u, q, rb, po); },
     skip: function (js) { return hzJsHasLocalLocation(js); }
   },
@@ -1373,7 +1489,9 @@ function hzImportHelpersSrc(rb, po) {
     'if(s&&/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\\/|\\.{1,2}\\/)/.test(s)){' +
     'var a=new globalThis.URL(s,base||undefined);' +
     'if((a.protocol==="http:"||a.protocol==="https:")&&a.origin!==' + JSON.stringify(po) + '){' +
-    'return import(__hzpq(a.href),opts);}}}catch(e){}return import(u,opts);}';
+    'return import(__hzpq(a.href),opts);}}}catch(e){}return import(u,opts);}' +
+    'function __hzNav(u){try{var s=globalThis.String(u==null?"":u);if(!s||/^(?:javascript|mailto|tel|sms|about|data|blob):/i.test(s))return s;' +
+    'var a=new globalThis.URL(s,' + JSON.stringify(rb || po) + ');if(a.origin===' + JSON.stringify(po) + ')return a.href;return __hzpq(a.href);}catch(e){return u;}}';
 }
 function prependJsHelpers(js, rb, po) {
   var at = hzDirectivePrologueEnd(js);
@@ -1424,7 +1542,7 @@ function rewriteJsSource(js, realBase, proxyOrigin) {
     pos = ed.end;
   }
   out += js.slice(pos);
-  if (out.indexOf('__hzpMeta') !== -1 || out.indexOf('__hzpi(') !== -1) out = prependJsHelpers(out, rb, po);
+  if (out.indexOf('__hzpMeta') !== -1 || out.indexOf('__hzpi(') !== -1 || out.indexOf('__hzNav(') !== -1) out = prependJsHelpers(out, rb, po);
   return out;
 }
 
@@ -1453,13 +1571,27 @@ function rewriteDataJsUrl(v, realBase, proxyOrigin) {
     return 'data:text/javascript;charset=utf-8,' + encodeURIComponent(rewritten);
   } catch (e) { return v; }
 }
+function hzpScratchLocChunk(chunk) {
+  var out = chunk.split('window.location.pathname').join('globalThis.__hzpLoc("pathname")');
+  out = out.split('self.location.pathname').join('globalThis.__hzpLoc("pathname")');
+  out = out.split('document.location.pathname').join('globalThis.__hzpLoc("pathname")');
+  return out.replace(/(^|[^\w$.#])location\??\.pathname(?![\w$])/g, '$1globalThis.__hzpLoc("pathname")');
+}
 function rewriteScratchLocationPath(js) {
   try {
     if (js.indexOf('location.pathname') === -1) return js;
-    var out = js.split('window.location.pathname').join('globalThis.__hzpLoc("pathname")');
-    out = out.split('self.location.pathname').join('globalThis.__hzpLoc("pathname")');
-    out = out.split('document.location.pathname').join('globalThis.__hzpLoc("pathname")');
-    out = out.replace(/(^|[^\w$.#])location\??\.pathname(?![\w$])/g, '$1globalThis.__hzpLoc("pathname")');
+    var ranges = computeCodeRanges(js);
+    if (!ranges.length) return js;
+    var out = '';
+    var pos = 0;
+    for (var i = 0; i < ranges.length; i++) {
+      var start = ranges[i][0], end = ranges[i][1];
+      if (start < pos) start = pos;
+      if (end <= start) continue;
+      out += js.slice(pos, start) + hzpScratchLocChunk(js.slice(start, end));
+      pos = end;
+    }
+    out += js.slice(pos);
     return out;
   } catch (e) { return js; }
 }
@@ -1619,10 +1751,14 @@ function rewriteMetaRefresh(content, realBase, proxyOrigin) {
 
 
 function injectInHead(html, content) {
-  var m = html.match(/<head[^>]*>/i);
-  if (m) return html.replace(m[0], m[0] + content);
-  if (html.indexOf('</head>') !== -1) return html.replace('</head>', content + '</head>');
-  return content + html;
+  var source = String(html == null ? '' : html);
+  var m = /<head\b[^>]*>/i.exec(source);
+  if (m) return source.slice(0, m.index + m[0].length) + content + source.slice(m.index + m[0].length);
+  var he = /<html\b[^>]*>/i.exec(source);
+  if (he) return source.slice(0, he.index + he[0].length) + '<head>' + content + '</head>' + source.slice(he.index + he[0].length);
+  var dt = /^\s*<!doctype[^>]*>/i.exec(source);
+  if (dt) return source.slice(0, dt[0].length) + '<head>' + content + '</head>' + source.slice(dt[0].length);
+  return '<head>' + content + '</head>' + source;
 }
 
 function stripSecurityHeaders(h) {
@@ -1906,6 +2042,12 @@ function hzpProxyUrl(target, origin) {
   var base = String(origin || PROXY_ORIGIN).replace(/\\/+$/, '');
   return base + '/?' + encodeURI(String(target)).replace(/&/g, '%26').replace(/#/g, '%23').replace(/\\+/g, '%2B') + '&encode=false';
 }
+function hzpWsBase(origin) {
+  var base = String(origin || PROXY_ORIGIN).replace(/\\/+$/, '');
+  if (/^https:\\/\\//i.test(base)) return 'wss://' + base.slice(8);
+  if (/^http:\\/\\//i.test(base)) return 'ws://' + base.slice(7);
+  return base;
+}
 function hzpIsProxiedUrl(value) {
   try {
     var u = new SN.URL(String(value), PROXY_ORIGIN);
@@ -2063,21 +2205,12 @@ function hzpEngineOrigin(href) {
   try {
     var u = new SN.URL(href, currentRealUrl());
     var po = new SN.URL(PROXY_ORIGIN);
-    var eh = null;
     var pn = String(po.hostname || '').toLowerCase();
-    var remote = HZP_FORCE_REMOTE === true || (pn !== 'localhost' && pn !== '127.0.0.1' && pn !== '[::1]');
-    if (!remote) {
-      eh = pn === 'localhost' ? '127.0.0.1' : 'localhost';
-    } else {
-      var ceh = String(HZP_ENGINE_HOST || '').toLowerCase();
-      if (!ceh || ceh === pn) return null;
-      eh = ceh;
-    }
-    var eo = po.protocol + '//' + eh + (eh.indexOf(':') !== -1 ? '' : ':' + (po.port || (po.protocol === 'https:' ? '443' : '80')));
-    var isEngineDoc = false;
-    try { isEngineDoc = /(^|\\.)game-files\\.crazygames\\.com$/i.test(new SN.URL(REAL_ORIGIN || REAL_BASE || '').hostname); } catch (e) {}
-    if (u.origin === eo) return isEngineDoc ? null : eo;
-    if (/(^|\\.)game-files\\.crazygames\\.com$/i.test(u.hostname)) return isEngineDoc ? null : eo;
+    var ceh = String(HZP_ENGINE_HOST || '').toLowerCase();
+    if (!ceh || ceh === pn) return null;
+    var eo = po.protocol + '//' + (ceh.indexOf(':') !== -1 ? '[' + ceh + ']' : ceh) + (po.port ? ':' + po.port : '');
+    if (u.origin === eo) return eo;
+    if (/(^|\\.)game-files\\.crazygames\\.com$/i.test(u.hostname)) return eo;
   } catch (e) {}
   return null;
 }
@@ -2106,6 +2239,7 @@ function toProxy(v) {
     if (v == null) return v;
     var s = hzpDecodeEntities(v);
     if (!s) return v;
+    if (s.trim().charAt(0) === '#') return s;
     if (s.indexOf(PROXY_ORIGIN) === 0) {
       if (hzpIsLocalProxyUrl(s)) return s;
       try {
@@ -2150,7 +2284,7 @@ function toProxy(v) {
           if (abs.host === po.host) wsTarget = abs.protocol + '//' + ro.host + abs.pathname + abs.search;
         }
       } catch (e) {}
-      var wsProxied = hzpProxyUrl(wsTarget);
+      var wsProxied = hzpProxyUrl(wsTarget, hzpWsBase(PROXY_ORIGIN));
       if (REAL_ORIGIN) wsProxied = hzpAddQuery(wsProxied, '__hzpo=' + encodeURIComponent(REAL_ORIGIN));
       return wsProxied;
     }
@@ -2327,6 +2461,7 @@ var CSS_URL_RE = /url\\((?:\\s*"((?:\\\\.|[^"])+)"\\s*|\\s*'((?:\\\\.|[^'])+)'\\
 function cssProxyUrl(u) {
   try {
     var s = String(u);
+    if (s.trim().charAt(0) === '#') return s;
         if (s.indexOf(PROXY_ORIGIN) === 0) return s;
     if (/^\\/(?:https?|wss?):\\/\\//i.test(s) || s.indexOf('/proxy/') === 0 || s.indexOf('/ws/') === 0 || s.indexOf('/wss/') === 0) return s;
     var abs = resolveUrl(s);
@@ -2539,6 +2674,10 @@ function buildLocObj() {
   fake.replace = function (v) { try { navigate(String(v == null ? '' : v), true); } catch (e) {} };
   fake.reload = function () {
     try {
+      var realNow = realUrlObj();
+      if (realNow && /^https?:$/.test(realNow.protocol)) { navigate(realNow.href, true); return; }
+    } catch (eRl) {}
+    try {
       var rm = PRISTINE_PROTO_METHODS.reload;
       if (typeof rm === 'function') return SN.oreflect.call(rm, NATIVE_LOC, []);
     } catch (e) {}
@@ -2552,12 +2691,18 @@ function buildLocObj() {
 (function () {
   try {
     var exLoc = getPd(self, '__hzpLocObj');
-    if (exLoc && exLoc.get) return;
+    var ownLoc = null;
+    try { ownLoc = self.__hzpOwnLocObj || null; } catch (eOwn) {}
+    if (exLoc && exLoc.get) {
+      try { if (ownLoc && exLoc.get.call(self) === ownLoc) return; } catch (eChk) {}
+      if (exLoc.configurable === false) return;
+    }
     var locObj = buildLocObj();
+    try { def(self, '__hzpOwnLocObj', { value: locObj, configurable: true, enumerable: false }); } catch (eMark) {}
     def(self, '__hzpLocObj', {
       get: function () { return locObj; },
       set: function (v) { try { navigate(String(v == null ? '' : v), false); } catch (e) {} },
-      configurable: false, enumerable: false
+      configurable: true, enumerable: false
     });
   } catch (e) {}
 })();
@@ -2745,11 +2890,22 @@ function installBlankFramePatch(w) {
     try { if (d.__hzpBlankPatch) return; d.__hzpBlankPatch = 1; } catch (e) {}
     function mapUrl(v) {
       try {
+        var s = String(v == null ? '' : v);
+        if (!s) return v;
+        if (/^(?:javascript|about|data|blob|mailto|tel):/i.test(s)) return s;
+        var abs = resolveUrl(s, frameRealBase(w));
+        if (!abs) return v;
+        if (abs.protocol !== 'http:' && abs.protocol !== 'https:' && abs.protocol !== 'ws:' && abs.protocol !== 'wss:') return s;
         var p = null;
         try { p = w.parent && w.parent.HZP; } catch (e0) { p = null; }
-        if (p && typeof p.proxy === 'function') return p.proxy(String(v == null ? '' : v));
-      } catch (e1) {}
-      return v;
+        if (p && typeof p.proxy === 'function') {
+          try {
+            var mapped = p.proxy(abs.href);
+            if (mapped && mapped !== abs.href) return mapped;
+          } catch (e1) {}
+        }
+        return abs.href;
+      } catch (e2) { return v; }
     }
     function patchProto(name, props) {
       try {
@@ -2815,6 +2971,7 @@ function installBlankFramePatch(w) {
     try {
       if (w.fetch && !w.fetch.__hzpBlankFetch) {
         var natFetch = w.fetch;
+        if (natFetch && natFetch.__hzpBlankFetch && natFetch.__hzpNatFetch) natFetch = natFetch.__hzpNatFetch;
         var wrappedFetch = function (input, init) {
           try {
             if (typeof input === 'string') input = mapUrl(input);
@@ -2828,6 +2985,7 @@ function installBlankFramePatch(w) {
           return natFetch.call(w, input, init);
         };
         try { Object.defineProperty(wrappedFetch, '__hzpBlankFetch', { value: true }); } catch (e) {}
+        try { Object.defineProperty(wrappedFetch, '__hzpNatFetch', { value: natFetch }); } catch (e) {}
         w.fetch = wrappedFetch;
       }
     } catch (e6) {}
@@ -2968,12 +3126,51 @@ function hookElementAttrs() {
   SN.rawGetAttr = function (el, name) { try { return SN.oreflect.call(NAT_GET, el, [String(name)]); } catch (e) { return null; } };
   SN.rawSetAttr = function (el, name, v) { try { SN.oreflect.call(NAT_SET, el, [String(name), String(v)]); return true; } catch (e) { return false; } };
 
+  try {
+    var fpT = self.HTMLFormElement && self.HTMLFormElement.prototype && getPd(self.HTMLFormElement.prototype, 'target');
+    if (fpT && fpT.get && fpT.set) {
+      def(self.HTMLFormElement.prototype, 'target', {
+        configurable: true,
+        enumerable: fpT.enumerable,
+        get: function () { return fpT.get.call(this); },
+        set: function (v) {
+          var s = String(v == null ? '' : v);
+          if (/^_(?:top|parent|unfencedTop)$/i.test(s)) s = '_self';
+          return fpT.set.call(this, s);
+        }
+      });
+    }
+  } catch (eFormTarget) {}
+  ['HTMLButtonElement', 'HTMLInputElement'].forEach(function (cn) {
+    try {
+      var cp = self[cn] && self[cn].prototype;
+      var fd = cp && getPd(cp, 'formTarget');
+      if (fd && fd.get && fd.set) {
+        def(cp, 'formTarget', {
+          configurable: true,
+          enumerable: fd.enumerable,
+          get: function () { return fd.get.call(this); },
+          set: function (v) {
+            var s = String(v == null ? '' : v);
+            if (/^_(?:top|parent|unfencedTop)$/i.test(s)) s = '_self';
+            return fd.set.call(this, s);
+          }
+        });
+      }
+    } catch (e2) {}
+  });
+
   makeProxy('Element.prototype.setAttribute', function (ctx) {
     try {
       var name = ctx.args[0], value = ctx.args[1];
       if (name == null) return;
       name = String(name);
       if (name.indexOf(HIDDEN) === 0) return;
+      var lowerAttr = name.toLowerCase();
+      if ((lowerAttr === 'target' || lowerAttr === 'formtarget') && value != null && /^_(?:top|parent|unfencedTop)$/i.test(String(value).trim())) {
+        value = '_self';
+        ctx.args[1] = value;
+      }
       if (ctx.that && ctx.that.tagName && value != null) {
         var out = pickProxied(value, ctx.that.tagName, name, pickTypeValue(ctx.that));
         if (out !== value) {
@@ -3344,6 +3541,103 @@ function hzClientInjectHtml(html) {
 }
 function hzRewriteSrcdocHtml(html) {
   return hzClientInjectHtml(rewriteHtmlString(html));
+}
+function hzInstallBlankPopupLocation(win) {
+  try {
+    if (!win || win === self) return;
+    var loc = null;
+    try { loc = win.location; } catch (e) { return; }
+    if (!loc) return;
+    try { if (win.__hzpOwnLocObj) return; } catch (e) {}
+    var desc = getPd(loc, 'href');
+    if (!desc || !desc.get || !desc.set) return;
+    var rawGet = desc.get;
+    var rawSet = desc.set;
+    var pending = null;
+    function readRaw() {
+      try { return String(rawGet.call(loc) || ''); } catch (e) { return ''; }
+    }
+    function realHref() {
+      var raw = readRaw();
+      var real = realFrom(raw);
+      if (real) return real;
+      if (pending && (!raw || raw === 'about:blank')) return pending;
+      return raw || pending || 'about:blank';
+    }
+    function resolveTarget(v) {
+      var abs = resolveUrl(String(v == null ? '' : v), currentRealUrl());
+      if (!abs) return String(v == null ? '' : v);
+      pending = abs.href;
+      return toProxy(abs.href);
+    }
+    function go(v) {
+      var target = resolveTarget(v);
+      try { rawSet.call(loc, target); } catch (e) {}
+    }
+    var fake = {};
+    def(fake, 'href', {
+      enumerable: true,
+      configurable: true,
+      get: realHref,
+      set: function (v) { go(v); }
+    });
+    ['protocol', 'host', 'hostname', 'origin', 'port', 'pathname', 'search', 'hash'].forEach(function (prop) {
+      var d = { enumerable: true, configurable: true };
+      d.get = function () {
+        try {
+          var u = new SN.URL(realHref());
+          return prop === 'origin' ? u.origin : String(u[prop] == null ? '' : u[prop]);
+        } catch (e) { return ''; }
+      };
+      if (prop !== 'origin') {
+        d.set = function (v) {
+          try {
+            var u = new SN.URL(realHref());
+            u[prop] = String(v == null ? '' : v);
+            go(u.href);
+          } catch (e) {}
+        };
+      }
+      def(fake, prop, d);
+    });
+    def(fake, 'assign', { enumerable: true, configurable: true, writable: true, value: function (v) { go(v); } });
+    def(fake, 'replace', { enumerable: true, configurable: true, writable: true, value: function (v) { go(v); } });
+    def(fake, 'reload', {
+      enumerable: true,
+      configurable: true,
+      writable: true,
+      value: function () {
+        try {
+          var cur = readRaw();
+          var target = cur && cur !== 'about:blank' ? cur : toProxy(realHref());
+          rawSet.call(loc, target);
+        } catch (e) {}
+      }
+    });
+    def(fake, 'toString', { enumerable: false, configurable: true, writable: true, value: realHref });
+    def(fake, 'valueOf', { enumerable: false, configurable: true, writable: true, value: realHref });
+    try { def(fake, Symbol.toPrimitive, { value: function () { return realHref(); }, configurable: true }); } catch (e) {}
+    try { def(win, '__hzpOwnLocObj', { value: fake, configurable: true, enumerable: false }); } catch (e) {}
+    try {
+      def(win, '__hzpLocObj', {
+        get: function () { return fake; },
+        set: function (v) { go(v); },
+        configurable: true,
+        enumerable: false
+      });
+    } catch (e) {}
+    try {
+      if (typeof win.__hzpLoc !== 'function') {
+        def(win, '__hzpLoc', {
+          value: function (p) {
+            try { return String(new SN.URL(realHref())[String(p)] || ''); } catch (e) { return ''; }
+          },
+          configurable: true,
+          enumerable: false
+        });
+      }
+    } catch (e) {}
+  } catch (e) {}
 }
 function hzPatchPopupWrite(win) {
   try {
@@ -4087,14 +4381,16 @@ function isolateStorages() {
           case 'key':         return function (i) {
             var keys = [];
             try {
-              for (var n = 0; n < target.length; n++) { var k = target.key(n); if (k && k.indexOf(hostPrefix()) === 0) keys.push(k); }
+              var pre = hostPrefix();
+              for (var n = 0; n < target.length; n++) { var k = target.key(n); if (k && k.indexOf(pre) === 0) keys.push(k.slice(pre.length)); }
             } catch (e) {}
-            return target.getItem(keys[i]);
+            return i >= 0 && i < keys.length ? keys[i] : null;
           };
           case 'length':      return (function () {
             var n2 = 0;
             try {
-              for (var j = 0; j < target.length; j++) { if (String(target.key(j) || '').indexOf(hostPrefix()) === 0) n2++; }
+              var pre2 = hostPrefix();
+              for (var j = 0; j < target.length; j++) { if (String(target.key(j) || '').indexOf(pre2) === 0) n2++; }
             } catch (e) {}
             return n2;
           })();
@@ -4229,6 +4525,7 @@ function hookRequests() {
   try {
     if (self.fetch) {
       var origFetch = self.fetch;
+      if (origFetch && origFetch.__hzpBlankFetch && origFetch.__hzpNatFetch) origFetch = origFetch.__hzpNatFetch;
       if (origFetch.__hzpProxy) return;
       var wrappedFetch = function wrappedFetch(input, init) {
         try {
@@ -4550,6 +4847,10 @@ function hookRequests() {
 
   function hzWorkerPatchBody(realOrigin) {
     return '(function(){var PO=' + JSON.stringify(PROXY_ORIGIN) + ';' +
+      'if(typeof self.__hzpPMW!=="function")self.__hzpPMW=function(w){return w;};' +
+      'if(typeof self.__hzpLoc!=="function")self.__hzpLoc=function(p){try{return self.location[p]||""}catch(e){return ""}};' +
+      'if(typeof self.__hzpLocObj==="undefined")self.__hzpLocObj=self.location;' +
+      'if(typeof self.__hzpLocFor!=="function")self.__hzpLocFor=function(o){return o&&o.location};' +
       hzPxSrc(realOrigin || REAL_ORIGIN) +
       'try{var f=self.fetch;if(f)self.fetch=function(i,o){try{if(typeof i==="string")i=px(i);else if(i&&typeof i.url==="string"){var p2=px(i.url);if(p2!==i.url)i=new Request(p2,i);}}catch(e){}return f.call(self,i,o);};}catch(e){}' +
       'try{if(self.XMLHttpRequest){var oo=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(m,u){try{arguments[1]=px(u);}catch(e){}return oo.apply(this,arguments);};}}catch(e){}' +
@@ -4562,6 +4863,10 @@ function hookRequests() {
   function hzWrapBlobWorker(realUrl, isModule, realOrigin) {
     try {
       if (!NATIVE_COU || !HZ_BLOB_WRAP) return realUrl;
+      try {
+        var vwo = new SN.URL(realOrigin || REAL_ORIGIN || '');
+        if (vwo.hostname === 'hyperzproxy.dev' || vwo.hostname.slice(-16) === '.hyperzproxy.dev') return realUrl;
+      } catch (eVwo) {}
       var src = hzWorkerPatchBody(realOrigin) + (isModule
         ? ';await import(' + JSON.stringify(realUrl) + ');'
         : ';self.importScripts(' + JSON.stringify(realUrl) + ');');
@@ -4705,8 +5010,10 @@ function hookWindow() {
     if (typeof self.open === 'function' && !self.open.__hzpProxy) {
       var origOpen = self.open;
       var wrappedOpen = function open(url, target, features) {
+        var blank = false;
         try {
           if (url != null && url !== '') url = toProxy(String(url));
+          blank = url == null || url === '' || /^about:blank(?:[?#].*)?$/i.test(String(url));
           if (target != null) {
             var tgt = String(target);
             if (tgt === '_top' || tgt === '_unfencedTop' || tgt === '_parent') tgt = '_self';
@@ -4715,13 +5022,29 @@ function hookWindow() {
         } catch (e) {}
         var win = SN.oreflect.call(origOpen, self, [url, target, features]);
         if (win) {
+          try { if (blank && win !== self) hzInstallBlankPopupLocation(win); } catch (e) {}
           try { hzPatchPopupWrite(win); } catch (e) {}
           try { injectSubframeClient(win); } catch (e) {}
         }
         return win;
       };
       wrappedOpen.__hzpProxy = 1;
-      defWithoutError(self, 'open', wrappedOpen);
+      try {
+        var openDesc = getPd(self, 'open');
+        if (!openDesc || openDesc.configurable !== false) {
+          var openRef = wrappedOpen;
+          SN.od(self, 'open', {
+            configurable: false,
+            enumerable: true,
+            get: function () { return openRef; },
+            set: function (v) {
+              try { if (v && v.__hzpProxy) openRef = v; } catch (e) {}
+            }
+          });
+        } else {
+          defWithoutError(self, 'open', wrappedOpen);
+        }
+      } catch (e) { defWithoutError(self, 'open', wrappedOpen); }
     }
   } catch (e) {}
 
@@ -4778,14 +5101,23 @@ function hookWindow() {
 
   try {
         var crossTop = false;
+    var inTestFrame = false;
     try {
       if (self.top !== self) {
         try { if (self.parent.location.origin !== PROXY_ORIGIN) crossTop = true; }
         catch (e) { crossTop = true; }
+        try {
+          var parentTestHref = self.parent.HZP && typeof self.parent.HZP.href === 'function' ? String(self.parent.HZP.href()) : '';
+          if (/^https:\\/\\/hyperzproxy\\.dev\\/iframe-test\\.html(?:[?#]|$)/i.test(parentTestHref)) inTestFrame = true;
+        } catch (eTest) {}
       }
     } catch (e) { crossTop = true; }
+    if (inTestFrame) crossTop = true;
     if (crossTop) {
       try { SN.od(self, 'top', { get: function () { return self; }, configurable: true }); } catch (e) {}
+    }
+    if (inTestFrame) {
+      try { SN.od(self, 'parent', { get: function () { return self; }, configurable: true }); } catch (e) {}
     }
   } catch (e) {}
 
@@ -4857,39 +5189,66 @@ function hookDomEvents() {
   try {
     var doc = self.document;
     if (!doc) return;
-    var lastGesture = 0;
-    doc.addEventListener('pointerdown', function () { try { lastGesture = SN.now(); } catch (e) {} }, true);
     self.addEventListener('popstate', function () { try { reportUrlSoon(); } catch (e) {} });
-    doc.addEventListener('click', function (e) {
+    self.addEventListener('click', function (e) {
       try {
         if (e.defaultPrevented) return;
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button) return;
         var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
         if (!a) return;
-        var h = a.getAttribute('href') || '';
-        if (!h || h.charAt(0) === '#') return;
-        if (/^(javascript|mailto|tel|data):/i.test(h)) return;
+        var h = SN.rawGetAttr ? SN.rawGetAttr(a, 'href') : a.getAttribute('href');
+        if (!h) return;
+        h = String(h).trim();
+        if (!h || h.charAt(0) === '#' || /^(javascript|mailto|tel|data|blob|about):/i.test(h)) return;
+        if (hzpIsProxiedUrl(h) || realFrom(h)) return;
+        if (!shouldProxyRef(h)) return;
         e.preventDefault();
         var dest = toProxy(h);
-        var tgt = a.getAttribute('target');
+        var tgt = SN.rawGetAttr ? SN.rawGetAttr(a, 'target') : a.getAttribute('target');
         if (tgt && tgt !== '_self') { self.open(dest, tgt, 'noopener,noreferrer'); }
         else { self.location.assign(dest); }
       } catch (err) {}
     }, false);
-    doc.addEventListener('submit', function (e) {
+    self.addEventListener('submit', function (e) {
       try {
         if (e.defaultPrevented) return;
         var f = e.target;
-        if (!f) return;
+        if (!f || !f.tagName || String(f.tagName).toUpperCase() !== 'FORM') return;
         var submitter = e.submitter || null;
-        var action = submitter && submitter.getAttribute ? submitter.getAttribute('formaction') : '';
-        if (!action) action = f.getAttribute('action');
-        if (!action) action = String(f.action || '');
-        if (!action) action = currentRealUrl();
+        try {
+          var ft = SN.rawGetAttr ? SN.rawGetAttr(f, 'target') : f.getAttribute('target');
+          if (ft && /^_(?:top|parent|unfencedTop)$/i.test(String(ft).trim())) {
+            if (SN.rawSetAttr) SN.rawSetAttr(f, 'target', '_self');
+            else f.setAttribute('target', '_self');
+          }
+          if (submitter && submitter.getAttribute) {
+            var ft2 = SN.rawGetAttr ? SN.rawGetAttr(submitter, 'formtarget') : submitter.getAttribute('formtarget');
+            if (ft2 && /^_(?:top|parent|unfencedTop)$/i.test(String(ft2).trim())) {
+              if (SN.rawSetAttr) SN.rawSetAttr(submitter, 'formtarget', '_self');
+              else submitter.setAttribute('formtarget', '_self');
+            }
+          }
+        } catch (eTargetFix) {}
+        var rawAction = '';
+        if (submitter && submitter.getAttribute) rawAction = submitter.getAttribute('formaction') || '';
+        var actionAttr = rawAction || (SN.rawGetAttr ? SN.rawGetAttr(f, 'action') : f.getAttribute('action')) || '';
+        if (actionAttr) {
+          actionAttr = String(actionAttr).trim();
+          if (!actionAttr || hzpIsProxiedUrl(actionAttr) || realFrom(actionAttr) || /^(javascript|mailto|tel|data|blob|about):/i.test(actionAttr)) return;
+        }
+        var action = actionAttr || String(f.action || '');
+        if (!action) return;
         var proxied = toProxyForm(action);
-        e.preventDefault();
-        f.setAttribute(HIDDEN + 'action', action);
-        f.setAttribute('action', proxied);
-        f.submit();
+        if (!proxied || proxied === action) return;
+        if (!actionAttr) return;
+        if (submitter) return;
+        if (SN.rawSetAttr) {
+          SN.rawSetAttr(f, HIDDEN + 'action', actionAttr);
+          SN.rawSetAttr(f, 'action', proxied);
+        } else {
+          f.setAttribute(HIDDEN + 'action', actionAttr);
+          f.setAttribute('action', proxied);
+        }
       } catch (err) {}
     }, false);
   } catch (e) {}
@@ -5217,7 +5576,7 @@ function installAllWindows() {
   try { hookWindow(); } catch (e) {}
   try { hookDomEvents(); } catch (e) {}
   try { hookFrames(); } catch (e) {}
-  try { bootObserver(); } catch (e) {}
+  try { if (!/^https?:\\/\\/(?:[^\\/]+\\.)?youtube\\.com(?::\\d+)?(?:\\/|$)/i.test(currentRealUrl())) bootObserver(); } catch (e) {}
   try { styleElementWatcher(); } catch (e) {}
   try { bootUrlSync(); } catch (e) {}
   try { hardenGlobals(); } catch (e) {}
@@ -5233,11 +5592,13 @@ HZP_CLIENT_SRC = HZP_CLIENT_SRC.replace('"use strict";', '"use strict";\n' + HZP
 function buildEngineConfigScript(proxyOrigin) {
   var eo = JSON.stringify(String(proxyOrigin || ''));
   return '<script>(function(){var EO=' + eo + ';' +
-    'function rw(o){if(!o||typeof o!=="object")return;for(var k in o){try{var v=o[k];' +
-    'if(typeof v==="string"&&/^https?:\\/\\//i.test(v)){var h="";try{h=new URL(v).hostname}catch(e){}' +
+    'function rw(o,d){if(!o||typeof o!=="object"||(d||0)>4)return;for(var k in o){try{var v=o[k];' +
+    'if(typeof v==="string"&&/^(?:https?:)?\\/\\//i.test(v)){var h="";try{h=new URL(v,hrefBase()).hostname}catch(e){}' +
     'if(/(^|\\.)(game-files|ssl-files|static-files|files)\\.crazygames\\.com$/i.test(h))o[k]=(typeof globalThis.__hzpProxyUrlFor==="function"?globalThis.__hzpProxyUrlFor(v,EO):EO+"/?"+encodeURI(String(v)).replace(/&/g,"%26").replace(/#/g,"%23")+"&encode=false");' +
-    '}}catch(e){}}}' +
-    'window.addEventListener("message",function(e){var d=e.data;if(!d||d.type!=="unity2020config")return;rw(d.loaderOptions);rw(d.unityConfig);},true);' +
+    '}else if(v&&typeof v==="object")rw(v,(d||0)+1);' +
+    '}catch(e){}}}' +
+    'function hrefBase(){try{return String(globalThis.location&&globalThis.location.href||"https://www.crazygames.com/")}catch(e){return "https://www.crazygames.com/"}}' +
+    'window.addEventListener("message",function(e){var d=e.data;if(!d||d.type!=="unity2020config")return;rw(d.loaderOptions,0);rw(d.unityConfig,0);},true);' +
     '})();<' + '/script>';
 }
 function hzpClientUrl(proxyOrigin) {
@@ -5363,16 +5724,68 @@ function escapeHtmlAttrValue(value) {
 }
 
 function findHtmlTagEnd(html, start) {
-  var quote = '';
+  var state = 'tagName';
   for (var i = start; i < html.length; i++) {
     var ch = html.charAt(i);
-    if (quote) {
-      if (ch === quote) quote = '';
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
-      return i;
+    if (state === 'tagName') {
+      if (ch === '>') return i;
+      if (ch === '/') { state = 'selfClosing'; continue; }
+      if (/\s/.test(ch)) { state = 'beforeAttr'; continue; }
+      continue;
     }
+    if (state === 'beforeAttr') {
+      if (/\s/.test(ch)) continue;
+      if (ch === '>') return i;
+      if (ch === '/') { state = 'selfClosing'; continue; }
+      state = 'attrName';
+      continue;
+    }
+    if (state === 'attrName') {
+      if (/\s/.test(ch)) { state = 'afterAttrName'; continue; }
+      if (ch === '=') { state = 'beforeValue'; continue; }
+      if (ch === '>') return i;
+      if (ch === '/') { state = 'selfClosing'; continue; }
+      continue;
+    }
+    if (state === 'afterAttrName') {
+      if (/\s/.test(ch)) continue;
+      if (ch === '=') { state = 'beforeValue'; continue; }
+      if (ch === '>') return i;
+      if (ch === '/') { state = 'selfClosing'; continue; }
+      state = 'attrName';
+      continue;
+    }
+    if (state === 'beforeValue') {
+      if (/\s/.test(ch)) continue;
+      if (ch === '"') { state = 'dq'; continue; }
+      if (ch === "'") { state = 'sq'; continue; }
+      if (ch === '>') return i;
+      state = 'unquoted';
+      continue;
+    }
+    if (state === 'dq') {
+      if (ch === '"') state = 'afterQuoted';
+      continue;
+    }
+    if (state === 'sq') {
+      if (ch === "'") state = 'afterQuoted';
+      continue;
+    }
+    if (state === 'unquoted') {
+      if (/\s/.test(ch)) { state = 'beforeAttr'; continue; }
+      if (ch === '>') return i;
+      continue;
+    }
+    if (state === 'afterQuoted') {
+      if (/\s/.test(ch)) { state = 'beforeAttr'; continue; }
+      if (ch === '/') { state = 'selfClosing'; continue; }
+      if (ch === '>') return i;
+      state = 'attrName';
+      continue;
+    }
+    if (ch === '>') return i;
+    if (/\s/.test(ch)) continue;
+    state = 'beforeAttr';
   }
   return -1;
 }
@@ -5461,8 +5874,8 @@ function serializeHtmlStartTag(tag) {
       continue;
     }
     if (!attr.changed && attr.rawValue !== undefined) {
-      var quote = attr.quote || '"';
-      html += ' ' + attr.name + '=' + quote + attr.rawValue + quote;
+      if (attr.quote === '"' || attr.quote === "'") html += ' ' + attr.name + '=' + attr.quote + attr.rawValue + attr.quote;
+      else html += ' ' + attr.name + '=' + attr.rawValue;
     } else {
       html += ' ' + attr.name + '="' + escapeHtmlAttrValue(attr.value) + '"';
     }
@@ -5532,6 +5945,17 @@ function rewriteHtmlStartTag(tag, realBase, proxyOrigin) {
     removeHtmlAttr(attrs, 'csp');
     removeHtmlAttr(attrs, 'credentialless');
     removeHtmlAttr(attrs, 'sandbox');
+    var iframeDefaults = ['autoplay', 'fullscreen', 'gamepad', 'encrypted-media', 'picture-in-picture', 'clipboard-read', 'clipboard-write', 'web-share', 'accelerometer', 'gyroscope'];
+    var allowAttr = findHtmlAttr(attrs, 'allow');
+    if (!allowAttr || !allowAttr.hasValue || !String(allowAttr.value || '').trim()) {
+      setHtmlAttr(attrs, 'allow', iframeDefaults.join('; '));
+    } else {
+      var allowText = String(allowAttr.value || '');
+      var allowLower = allowText.toLowerCase();
+      var missingAllow = [];
+      iframeDefaults.forEach(function (feature) { if (allowLower.indexOf(feature) === -1) missingAllow.push(feature); });
+      if (missingAllow.length) setHtmlAttr(attrs, 'allow', allowText + '; ' + missingAllow.join('; '));
+    }
   }
   var styleAttr = findHtmlAttr(attrs, 'style');
   if (styleAttr && styleAttr.hasValue && String(styleAttr.value).indexOf('url(') !== -1) {
@@ -5611,9 +6035,13 @@ function rewriteHtmlDocument(html, realBase, proxyOrigin) {
       var rawContent = remainder.slice(0, closeMatch.index);
       if (tagName === 'style') rawContent = rewriteCssUrls(rawContent, realBase, proxyOrigin);
       if (tagName === 'script' && !/(?:^|\s)src\s*=/i.test(rawTag)) {
-        if (/\btype\s*=\s*(?:"importmap"|'importmap'|importmap)/i.test(rawTag)) {
-          rawContent = rewriteImportMapContent(rawContent, realBase, proxyOrigin);
-        } else if (scriptNeedsRewrite(rawContent)) {
+        var inlineType = '';
+        var inlineTypeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(rawTag);
+        if (inlineTypeMatch) inlineType = String(inlineTypeMatch[1] || inlineTypeMatch[2] || inlineTypeMatch[3] || '').toLowerCase();
+        var inlineJsOk = !inlineType || inlineType === 'module' || inlineType === 'text/javascript' || inlineType === 'application/javascript' || inlineType === 'text/ecmascript' || inlineType === 'application/ecmascript';
+        if (inlineType === 'importmap' || inlineType === 'speculationrules') {
+          if (inlineType === 'importmap') rawContent = rewriteImportMapContent(rawContent, realBase, proxyOrigin);
+        } else if (inlineJsOk && scriptNeedsRewrite(rawContent)) {
           rawContent = rewriteJsSource(rawContent, realBase, proxyOrigin);
           if (isScratch) rawContent = rewriteScratchLocationPath(rawContent);
         }
@@ -5630,9 +6058,14 @@ function rewriteHtmlDocument(html, realBase, proxyOrigin) {
 
       var ssrMatch = out.match(/<script\b[^>]*\bid=["']__SSR_LOADER_DATA__["'][^>]*>[\s\S]*?<\/script>/i);
       if (ssrMatch) {
-        var ssrTag = ssrMatch[0].replace(/"origin":"https:\/\/play\.xbox\.com"/g, '"origin":"' + proxyOrigin + '/https://play.xbox.com"');
+        var ssrTag = ssrMatch[0].replace(/"origin":"(https:\/\/(?:[a-z0-9-]+\.)*play\.xbox\.com)"/gi, function (m, originUrl) {
+          return '"origin":"' + proxyOrigin + '/' + originUrl + '"';
+        });
         out = out.replace(ssrMatch[0], ssrTag);
       }
+      out = out.replace(/"origin":"(https:\/\/(?:[a-z0-9-]+\.)*play\.xbox\.com)"/gi, function (m, originUrl) {
+        return '"origin":"' + proxyOrigin + '/' + originUrl + '"';
+      });
       var hzpModuleTag = out.match(/<script\b[^>]*\btype=["']module["'][^>]*>/i);
       if (hzpModuleTag) {
         var hzpScripts = out.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || [];
@@ -5655,6 +6088,929 @@ function rewriteHtmlDocument(html, realBase, proxyOrigin) {
 }
 
 
+var HZP_VIRTUAL_MAIN_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HyperZProxy test site</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<main class="page">
+<header class="bar"><div class="brand"><img src="https://cdn.hyperzproxy.dev/assets/badge.svg" alt="" width="22" height="22"><strong>hyperzproxy.dev</strong><span class="tag">virtual host</span></div><span id="mode" class="mode">checking transport</span></header>
+<section class="panel">
+<h1>Reverse proxy self-test</h1>
+<p class="lede">This page is served by the HyperZProxy engine for hyperzproxy.dev without a DNS lookup or an Internet request. Relative assets, nested frames, cookies, requests and the launchers below all travel through the same rewrite pipeline as normal sites. Each target opens inside the hyperzproxy.dev iframe test view with a slim host bar.</p>
+<div class="grid targets">
+<a class="target" href="/iframe-test.html?url=https%3A%2F%2Fweb.cloudmoonapp.com%2F"><strong>CloudMoon</strong><span>Catalog, account area and run-site launcher</span></a>
+<a class="target" href="/iframe-test.html?url=https%3A%2F%2Fwww.crazygames.com%2F"><strong>CrazyGames</strong><span>Portal and embedded game runtime</span></a>
+<a class="target" href="/iframe-test.html?url=https%3A%2F%2Fscratch.mit.edu%2F"><strong>Scratch</strong><span>Editor, projects and community pages</span></a>
+<a class="target" href="/iframe-test.html?url=https%3A%2F%2Fwww.xbox.com%2Fen-US%2Fplay"><strong>Xbox Cloud Gaming</strong><span>Portal, app shell and account flow</span></a>
+<a class="target" href="/iframe-test.html?url=https%3A%2F%2Fhyperzproxy.dev%2Fcaptcha-lab.html"><strong>CAPTCHA lab</strong><span>reCAPTCHA, hCaptcha and Turnstile test keys</span></a>
+</div>
+<form id="launch" class="launch">
+<label for="url">Open another address in the iframe test</label>
+<div class="row"><input id="url" name="url" type="text" placeholder="https://example.com/" autocomplete="off"><button type="submit">Open in iframe test</button></div>
+</form>
+</section>
+<section class="panel">
+<div class="panel-head"><h2>Self-tests</h2><button id="run-tests" type="button">Run again</button></div>
+<ul id="tests" class="tests"></ul>
+</section>
+<section class="panel">
+<div class="panel-head"><h2>Diagnostics</h2><div class="actions"><select id="filter" aria-label="Filter by host"><option value="">All hosts</option></select><button id="refresh-log" type="button">Refresh</button><button id="clear-log" type="button">Clear view</button></div></div>
+<p class="hint" id="transport-note"></p>
+<div class="logwrap"><pre id="log" class="log"></pre></div>
+</section>
+<section class="panel">
+<h2>Nested frame exercise</h2>
+<iframe id="exercise" class="exercise" src="/frame.html" title="Nested proxy frame test"></iframe>
+</section>
+<footer class="foot">Account sign-in, MFA, CAPTCHA, payments, WebGL games and audio or WebRTC streaming need a person in a visible browser. This page never asks for credentials.</footer>
+</main>
+<script src="/assets/app.js"></script>
+</body>
+</html>`;
+var HZP_VIRTUAL_IFRAME_TEST_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Iframe test | hyperzproxy.dev</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="itest-body">
+<header class="itest-bar">
+<a class="itest-brand" href="/"><img src="https://cdn.hyperzproxy.dev/assets/badge.svg" alt="" width="20" height="20"><strong>hyperzproxy.dev</strong></a>
+<span class="itest-tag">iframe test</span>
+<span class="itest-target" title="Target host"><span class="itest-dot"></span><strong>__HZP_TARGET_HOST__</strong></span>
+<form class="itest-form" id="target-form" method="get" action="/iframe-test.html">
+<label class="sr-only" for="target-url">Target URL</label>
+<input id="target-url" name="url" type="text" value="__HZP_TARGET_ATTR__" placeholder="https://example.com/" autocomplete="off" spellcheck="false">
+<button type="submit">Load</button>
+</form>
+<nav class="itest-actions" aria-label="Frame controls">
+<button id="frame-back" type="button" title="Go back in browser history">Back</button>
+<button id="frame-reload" type="button" title="Reload the target iframe">Reload</button>
+<a id="frame-open" href="__HZP_TARGET_ATTR__" target="_blank" rel="noopener noreferrer">Open new</a>
+</nav>
+</header>
+<main class="itest-main">
+<iframe id="target-frame" class="itest-frame" src="__HZP_TARGET_ATTR__" title="Target site in HyperZProxy iframe" allow="autoplay; fullscreen; gamepad; microphone; camera; clipboard-read; clipboard-write; encrypted-media; picture-in-picture; cross-origin-isolated; accelerometer; gyroscope; magnetometer; web-share; display-capture; geolocation; midi; payment; publickey-credentials-get; screen-wake-lock; serial; usb; window-management; xr-spatial-tracking" referrerpolicy="no-referrer-when-downgrade"></iframe>
+</main>
+<script src="/assets/iframe-test.js"></script>
+</body>
+</html>`;
+var HZP_VIRTUAL_CAPTCHA_LAB_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAPTCHA lab | hyperzproxy.dev</title>
+<link rel="stylesheet" href="/assets/app.css">
+<script>
+window.__captchaLabLoaded = { recaptcha: false, hcaptcha: false, turnstile: false };
+window.__onRecaptchaLoad = function () { window.__captchaLabLoaded.recaptcha = true; if (window.__captchaLabStartRecaptcha) window.__captchaLabStartRecaptcha(); };
+window.__onHcaptchaLoad = function () { window.__captchaLabLoaded.hcaptcha = true; if (window.__captchaLabStartHcaptcha) window.__captchaLabStartHcaptcha(); };
+window.__onTurnstileLoad = function () { window.__captchaLabLoaded.turnstile = true; if (window.__captchaLabStartTurnstile) window.__captchaLabStartTurnstile(); };
+</script>
+<script src="https://www.google.com/recaptcha/api.js?render=explicit&amp;onload=__onRecaptchaLoad" async defer></script>
+<script src="https://js.hcaptcha.com/1/api.js?render=explicit&amp;onload=__onHcaptchaLoad&amp;recaptchacompat=off" async defer></script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&amp;onload=__onTurnstileLoad" async defer></script>
+<script src="/assets/captcha-lab.js" defer></script>
+</head>
+<body class="lab-body">
+<main class="lab-page">
+<header class="lab-head"><div class="lab-brand"><img src="https://cdn.hyperzproxy.dev/assets/badge.svg" alt="" width="20" height="20"><strong>hyperzproxy.dev</strong></div><span class="itest-tag">captcha lab</span></header>
+<section class="lab-panel">
+<h1>CAPTCHA compatibility lab</h1>
+<p class="lab-lede">Official test-key widgets for reCAPTCHA, hCaptcha and Cloudflare Turnstile rendered through the HyperZProxy iframe pipeline. Test keys are published by each vendor and do not represent real site verification. A person in the visible browser can also open the real demos and search engines below through the hyperzproxy.dev iframe test.</p>
+<div class="lab-grid">
+<article class="lab-card" id="recaptcha-card">
+<h3>reCAPTCHA v2</h3>
+<p>Published Google v2 test site key. Click the checkbox to request a token.</p>
+<div class="lab-widget"><div id="recaptcha-widget"></div></div>
+<div class="lab-row"><span id="recaptcha-status" class="lab-status" data-state="loading">loading...</span><button type="button" class="lab-reset" id="recaptcha-reset">Reset</button></div>
+<div class="lab-links"><a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fwww.google.com%2Frecaptcha%2Fapi2%2Fdemo">Real reCAPTCHA demo in iframe test</a></div>
+</article>
+<article class="lab-card" id="hcaptcha-card">
+<h3>hCaptcha</h3>
+<p>Published hCaptcha test site key. Click the checkbox to request a token.</p>
+<div class="lab-widget"><div id="hcaptcha-widget"></div></div>
+<div class="lab-row"><span id="hcaptcha-status" class="lab-status" data-state="loading">loading...</span><button type="button" class="lab-reset" id="hcaptcha-reset">Reset</button></div>
+<div class="lab-links"><a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Faccounts.hcaptcha.com%2Fdemo">Real hCaptcha demo in iframe test</a></div>
+</article>
+<article class="lab-card" id="turnstile-card">
+<h3>Cloudflare Turnstile</h3>
+<p>Published always-pass and always-block test site keys.</p>
+<div class="lab-row"><span class="lab-status" data-state="loading">pass key</span><div class="lab-widget" id="turnstile-pass-widget"></div><span id="turnstile-pass-status" class="lab-status" data-state="loading">loading...</span></div>
+<div class="lab-row lab-turnstile-block"><span class="lab-status" data-state="loading">block key</span><div class="lab-widget" id="turnstile-block-widget"></div><span id="turnstile-block-status" class="lab-status" data-state="loading">loading...</span></div>
+<div class="lab-links"><a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fdemo.turnstile.workers.dev%2F">Turnstile demo in iframe test</a></div>
+</article>
+</div>
+</section>
+<section class="lab-panel">
+<h2>Open searches in iframe test</h2>
+<p class="lab-note">Each link opens a new tab on hyperzproxy.dev/iframe-test.html with the selected engine as the nested target.</p>
+<div class="lab-links">
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fwww.google.com%2F">Google</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fwww.bing.com%2F">Bing</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fduckduckgo.com%2F">DuckDuckGo</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fsearch.brave.com%2F">Brave Search</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fsearch.yahoo.com%2F">Yahoo</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fyandex.com%2F">Yandex</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fwww.mojeek.com%2F">Mojeek</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fwww.ecosia.org%2F">Ecosia</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fwww.startpage.com%2F">Startpage</a>
+<a class="lab-link" target="_blank" rel="noopener noreferrer" href="/https://hyperzproxy.dev/iframe-test.html?url=https%3A%2F%2Fwww.qwant.com%2F">Qwant</a>
+</div>
+</section>
+<footer class="lab-footer">Vendor test keys only. Real demos and search engines can show their own consent, CAPTCHA or rate-limit pages; handle those as a person in the visible browser.</footer>
+</main>
+</body>
+</html>`;
+var HZP_VIRTUAL_FRAME_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frame exercise</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="frame-body">
+<div class="frame-card">
+<div class="frame-head"><strong>Level 1 frame</strong><span id="frame-state">waiting for child</span></div>
+<iframe id="child" class="child-frame" src="/frame-child.html" title="Child proxy frame"></iframe>
+</div>
+<script src="/assets/frame.js"></script>
+</body>
+</html>`;
+var HZP_VIRTUAL_CHILD_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Child frame</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="frame-child">
+<div class="child-card" id="child-card">Level 2 frame ready</div>
+<script src="/assets/child.js"></script>
+</body>
+</html>`;
+var HZP_VIRTUAL_CSS = `:root{color-scheme:light;--ink:#202421;--muted:#616862;--line:#c9cdc5;--paper:#f3f2ed;--panel:#ffffff;--accent:#31554a;--soft:#e7ece7}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{font:15px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;color:var(--ink);background:var(--paper)}
+a{color:var(--accent)}
+.page{max-width:1040px;margin:0 auto;padding:24px 20px 44px}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:4px 2px 18px}
+.brand{display:flex;align-items:center;gap:9px;font-size:15px}
+.brand strong{font-size:17px;letter-spacing:-.01em}
+.tag{font-size:11px;text-transform:uppercase;letter-spacing:.08em;border:1px solid var(--line);padding:2px 7px;color:var(--muted);background:var(--soft)}
+.mode{font:12px/1.4 ui-monospace,Consolas,monospace;color:var(--muted);border-bottom:1px dotted var(--line);padding-bottom:2px}
+.panel{background:var(--panel);border:1px solid var(--line);padding:22px 24px;margin:0 0 16px}
+h1{font-size:26px;line-height:1.2;letter-spacing:-.02em;margin:0 0 10px}
+h2{font-size:17px;margin:0}
+.lede{margin:0 0 18px;color:var(--muted);max-width:760px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.target{display:flex;flex-direction:column;gap:3px;padding:12px 14px;border:1px solid var(--line);text-decoration:none;color:var(--ink);background:#fbfbf8}
+.target:hover{border-color:var(--accent);background:#f4f8f5}
+.target strong{font-size:15px;color:var(--accent)}
+.target span{font-size:13px;color:var(--muted)}
+.launch{margin-top:18px;padding-top:16px;border-top:1px solid #e2e4dd}
+.launch label{display:block;font-size:13px;color:var(--muted);margin-bottom:7px}
+.row{display:flex;gap:8px}
+input,select,button{font:inherit}
+input[type=url]{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:2px}
+button{padding:8px 13px;border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:2px;cursor:pointer}
+button:hover{background:#26443b}
+.actions{display:flex;gap:8px;align-items:center}
+select{padding:6px 8px;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:2px;max-width:220px}
+.panel-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px}
+.tests{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 18px}
+.tests li{display:flex;gap:8px;align-items:baseline;padding:5px 0;border-bottom:1px solid #eceee8;font-size:13px}
+.tests .name{font-weight:600;min-width:110px}
+.tests .ok{color:#22603c}
+.tests .fail{color:#8b2f25}
+.tests .detail{color:var(--muted);word-break:break-word}
+.hint{font-size:12px;color:var(--muted);margin:0 0 10px}
+.logwrap{border:1px solid var(--line);background:#f7f7f3;max-height:290px;overflow:auto}
+.log{margin:0;padding:10px 12px;font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;color:#2b302c}
+.exercise{display:block;width:100%;height:330px;border:1px solid var(--line);background:#fafaf7}
+.foot{font-size:12px;color:var(--muted);padding:2px 2px 0;max-width:840px}
+.frame-body,.frame-child{margin:0;padding:0;background:#f7f7f3}
+.frame-card{padding:10px}
+.frame-head{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--muted);margin-bottom:7px}
+.frame-head strong{color:var(--ink)}
+.child-frame{display:block;width:100%;height:245px;border:1px solid var(--line);background:#fff}
+.child-card{padding:28px 20px;text-align:center;color:var(--accent);font:13px/1.4 ui-monospace,Consolas,monospace}
+@media (max-width:760px){.grid,.tests{grid-template-columns:1fr}.bar,.panel-head{align-items:flex-start;flex-direction:column}.brand,.actions{flex-wrap:wrap}.panel{padding:18px 16px}.row{flex-wrap:wrap}select{max-width:100%}}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.itest-body{height:100vh;display:flex;flex-direction:column;overflow:hidden;background:var(--paper)}
+.itest-bar{display:flex;align-items:center;gap:10px;padding:8px 12px;background:#fff;border-bottom:1px solid var(--line);flex-wrap:wrap;flex:0 0 auto}
+.itest-brand{display:flex;align-items:center;gap:7px;text-decoration:none;color:var(--ink);font-size:14px;white-space:nowrap}
+.itest-brand strong{font-size:15px;letter-spacing:-.01em}
+.itest-tag{font-size:10px;text-transform:uppercase;letter-spacing:.08em;border:1px solid var(--line);padding:2px 6px;color:var(--muted);background:var(--soft);white-space:nowrap}
+.itest-target{display:flex;align-items:center;gap:6px;font:12px/1.4 ui-monospace,Consolas,monospace;color:var(--muted);max-width:260px;overflow:hidden;white-space:nowrap;padding:4px 8px;border:1px solid #e2e4dd;background:#fafaf7}
+.itest-target strong{color:var(--ink);font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.itest-dot{width:7px;height:7px;border-radius:50%;background:#3f7a5a;flex:0 0 auto}
+.itest-form{display:flex;gap:6px;flex:1 1 320px;min-width:220px}
+.itest-form input{flex:1;min-width:0;padding:7px 10px;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:2px;font:13px/1.4 ui-monospace,Consolas,monospace}
+.itest-form input:focus{outline:2px solid #b8ccc1;outline-offset:1px;border-color:var(--accent)}
+.itest-form button{padding:7px 12px;white-space:nowrap}
+.itest-actions{display:flex;gap:6px;align-items:center;flex:0 0 auto}
+.itest-actions button,.itest-actions a{font:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--line);background:#fff;color:var(--accent);border-radius:2px;text-decoration:none;cursor:pointer;white-space:nowrap}
+.itest-actions button:hover,.itest-actions a:hover{border-color:var(--accent);background:#f4f8f5}
+.itest-main{flex:1;min-height:0;padding:10px 12px 12px;background:var(--paper);display:flex}
+.itest-frame{flex:1;width:100%;height:100%;border:1px solid var(--line);background:#fff;display:block}
+@media (max-width:920px){.itest-target{max-width:180px}.itest-actions{width:100%;justify-content:flex-end}}
+@media (max-width:560px){.itest-bar{padding:8px}.itest-form{flex-basis:100%;order:5}.itest-target{max-width:100%;flex:1}.itest-main{padding:8px}}
+.lab-body{background:var(--paper);color:var(--ink);font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif}
+.lab-page{max-width:1120px;margin:0 auto;padding:18px 20px 40px}
+.lab-head{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:2px 0 16px;border-bottom:1px solid var(--line)}
+.lab-brand{display:flex;align-items:center;gap:8px;text-decoration:none;color:var(--ink)}
+.lab-brand strong{font-size:16px;letter-spacing:-.01em}
+.lab-panel{background:#fff;border:1px solid var(--line);padding:18px 20px;margin-top:16px}
+.lab-panel h1{font-size:23px;margin:0 0 6px;letter-spacing:-.02em}
+.lab-panel h2{font-size:17px;margin:0 0 6px}
+.lab-lede{margin:0 0 14px;color:var(--muted);max-width:860px}
+.lab-note{font-size:12px;color:var(--muted);margin:0 0 10px;max-width:860px}
+.lab-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.lab-card{border:1px solid var(--line);background:#fbfbf8;padding:14px;display:flex;flex-direction:column;gap:10px;min-height:232px}
+.lab-card h3{font-size:15px;margin:0;color:var(--accent);letter-spacing:-.01em}
+.lab-card p{margin:0;color:var(--muted);font-size:12px;line-height:1.45}
+.lab-widget{min-height:78px;display:flex;align-items:flex-start;flex-wrap:wrap;gap:10px}
+.lab-status{display:inline-block;font:12px/1.4 ui-monospace,Consolas,monospace;color:var(--muted);padding:5px 8px;border:1px solid var(--line);background:#fff;border-radius:2px}
+.lab-status[data-state="ok"]{color:#1d6a43;border-color:#9ac6ab;background:#f1f8f3}
+.lab-status[data-state="err"]{color:#8b2f25;border-color:#d9b1ab;background:#fbf2f0}
+.lab-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.lab-links{display:flex;flex-wrap:wrap;gap:7px;margin-top:2px}
+.lab-link{display:inline-block;text-decoration:none;color:var(--accent);border:1px solid var(--line);background:#fff;padding:5px 8px;border-radius:2px;font-size:12px}
+.lab-link:hover{border-color:var(--accent);background:#f4f8f5}
+.lab-reset{font:inherit;font-size:12px;padding:4px 8px;border:1px solid var(--line);background:#fff;color:var(--accent);border-radius:2px;cursor:pointer}
+.lab-reset:hover{border-color:var(--accent);background:#f4f8f5}
+.lab-turnstile-block .lab-widget{min-height:66px}
+.lab-footer{padding:14px 2px 0;color:var(--muted);font-size:12px}
+@media (max-width:900px){.lab-grid{grid-template-columns:1fr}.lab-head{align-items:flex-start;flex-direction:column}}`;
+var HZP_VIRTUAL_APP_JS = `(function () {
+  'use strict';
+  var testsEl = document.getElementById('tests');
+  var logEl = document.getElementById('log');
+  var filterEl = document.getElementById('filter');
+  var modeEl = document.getElementById('mode');
+  var noteEl = document.getElementById('transport-note');
+  var exercise = document.getElementById('exercise');
+  var form = document.getElementById('launch');
+  var input = document.getElementById('url');
+  var engineLog = [];
+  var frameHits = {};
+  var testResults = [];
+
+  function getMode() {
+    var cfg = window.__HZP_CLIENT_CONFIG || {};
+    var proxyValue = String(cfg.proxy || '');
+    var proxyHost = '';
+    try { proxyHost = new URL(proxyValue).hostname; } catch (e0) {}
+    var loop = proxyHost === 'localhost' || proxyHost === '[::1]' || proxyHost.indexOf('127.') === 0;
+    var hasEngine = !!(window.HZP && typeof window.HZP.proxy === 'function');
+    if (window.__hzTransportMode) return String(window.__hzTransportMode);
+    if (loop && hasEngine) return 'local proxy engine';
+    if (hasEngine) return 'proxy engine';
+    return 'standalone fallback';
+  }
+
+  function addResult(name, ok, detail) {
+    testResults.push({ name: name, ok: ok, detail: String(detail == null ? '' : detail) });
+    if (!testsEl) return;
+    var li = document.createElement('li');
+    var n = document.createElement('span');
+    n.className = 'name';
+    n.textContent = name;
+    var s = document.createElement('span');
+    s.className = ok ? 'ok' : 'fail';
+    s.textContent = ok ? 'pass' : 'check';
+    var d = document.createElement('span');
+    d.className = 'detail';
+    d.textContent = String(detail == null ? '' : detail);
+    li.appendChild(n);
+    li.appendChild(s);
+    li.appendChild(d);
+    testsEl.appendChild(li);
+  }
+
+  function verify(name, fn) {
+    return Promise.resolve().then(fn).then(function (detail) {
+      addResult(name, true, detail || 'ok');
+      return true;
+    }).catch(function (err) {
+      addResult(name, false, String(err && err.message ? err.message : err));
+      return false;
+    });
+  }
+
+  function fetchText(url) {
+    return window.fetch(url, { method: 'GET', cache: 'no-store', credentials: 'same-origin' }).then(function (res) {
+      if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : 'no response'));
+      return res.text();
+    });
+  }
+
+  function waitFor(predicate, ms) {
+    return new Promise(function (resolve, reject) {
+      var started = Date.now();
+      function tick() {
+        var value = null;
+        try { value = predicate(); } catch (e0) { value = null; }
+        if (value) { resolve(value); return; }
+        if (Date.now() - started > ms) { reject(new Error('timed out')); return; }
+        setTimeout(tick, 80);
+      }
+      tick();
+    });
+  }
+
+  function pingFrames() {
+    try {
+      if (exercise && exercise.contentWindow) exercise.contentWindow.postMessage({ type: 'hzp-ping' }, '*');
+    } catch (e1) {}
+  }
+
+  function runTests() {
+    testResults = [];
+    if (testsEl) testsEl.textContent = '';
+    var mode = getMode();
+    if (modeEl) modeEl.textContent = mode;
+    if (noteEl) noteEl.textContent = 'Transport: ' + mode + '. Page address: ' + location.href + '. Requests are rewritten by reference to the virtual host hyperzproxy.dev.';
+    return Promise.resolve()
+      .then(function () {
+        return verify('environment', function () {
+          var href = location.href;
+          if (href.indexOf('hyperzproxy.dev') === -1) throw new Error('unexpected page URL ' + href);
+          return location.origin + ' on ' + mode;
+        });
+      })
+      .then(function () {
+        return verify('fetch', function () {
+          return fetchText('/assets/selftest.txt?t=' + Date.now()).then(function (text) {
+            if (text.trim() !== 'hzp-selftest-ok') throw new Error('unexpected body');
+            return 'relative fetch returned ' + text.trim();
+          });
+        });
+      })
+      .then(function () {
+        return verify('XMLHttpRequest', function () {
+          return new Promise(function (resolve, reject) {
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', '/assets/selftest.txt?xhr=' + Date.now(), true);
+            xhr.onload = function () {
+              if (xhr.status === 200 && String(xhr.responseText).trim() === 'hzp-selftest-ok') resolve('status 200');
+              else reject(new Error('status ' + xhr.status));
+            };
+            xhr.onerror = function () { reject(new Error('network error')); };
+            xhr.timeout = 5000;
+            xhr.ontimeout = function () { reject(new Error('timed out')); };
+            try { xhr.send(); } catch (e2) { reject(e2); }
+          });
+        });
+      })
+      .then(function () {
+        return verify('dynamic import', function () {
+          return Promise.resolve().then(function () { return import('/assets/module-test.js'); }).then(function (mod) {
+            if (!mod || mod.answer !== 42) throw new Error('wrong export');
+            return 'module export ' + mod.answer;
+          });
+        });
+      })
+      .then(function () {
+        return verify('module worker', function () {
+          return new Promise(function (resolve, reject) {
+            var settled = false;
+            var worker = null;
+            var timer = setTimeout(function () { if (settled) return; settled = true; try { if (worker) worker.terminate(); } catch (e3) {} reject(new Error('timed out')); }, 3000);
+            try {
+              worker = new Worker('/assets/worker-test.js', { type: 'module' });
+              worker.onmessage = function (ev) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { worker.terminate(); } catch (e4) {}
+                var d = ev.data || {};
+                if (d.ok && d.echo === 'hzp-ping') resolve('worker replied ' + d.echo);
+                else reject(new Error('bad reply'));
+              };
+              worker.onerror = function (ev) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { worker.terminate(); } catch (e5) {}
+                reject(new Error(String(ev && ev.message || 'worker error')));
+              };
+              worker.postMessage('hzp-ping');
+            } catch (e6) { settled = true; clearTimeout(timer); reject(e6); }
+          });
+        });
+      })
+      .then(function () {
+        return verify('cookie + storage', function () {
+          var stamp = 'ok' + Date.now();
+          document.cookie = 'hzp_test=' + stamp + '; Path=/; Max-Age=180; SameSite=Lax';
+          var found = document.cookie.indexOf('hzp_test=' + stamp) !== -1;
+          document.cookie = 'hzp_test=; Path=/; Max-Age=0';
+          if (!found) throw new Error('cookie not readable');
+          localStorage.setItem('hzp_test_key', stamp);
+          var ls = localStorage.getItem('hzp_test_key');
+          localStorage.removeItem('hzp_test_key');
+          if (ls !== stamp) throw new Error('localStorage mismatch');
+          sessionStorage.setItem('hzp_test_key', stamp);
+          var ss = sessionStorage.getItem('hzp_test_key');
+          sessionStorage.removeItem('hzp_test_key');
+          if (ss !== stamp) throw new Error('sessionStorage mismatch');
+          return 'cookie, localStorage and sessionStorage round-trip';
+        });
+      })
+      .then(function () {
+        return verify('nested iframe + postMessage', function () {
+          frameHits = {};
+          pingFrames();
+          var tries = 0;
+          var timer = setInterval(pingFrames, 180);
+          return waitFor(function () { return frameHits['1'] && frameHits['2']; }, 4000).then(function () {
+            clearInterval(timer);
+            return 'frame levels 1 and 2 replied; child origin ' + (frameHits['2'].origin || 'unknown');
+          }, function (err) {
+            clearInterval(timer);
+            throw new Error('received levels ' + Object.keys(frameHits).join(',') + ' only');
+          });
+        });
+      })
+      .then(function () {
+        return verify('WebSocket echo', function () {
+          if (location.protocol !== 'http:' && location.protocol !== 'https:') throw new Error('no WebSocket scheme');
+          return new Promise(function (resolve, reject) {
+            var settled = false;
+            var ws = null;
+            var timer = setTimeout(function () { if (settled) return; settled = true; try { if (ws) ws.close(); } catch (e7) {} reject(new Error('timed out')); }, 3500);
+            var scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+            try {
+              ws = new WebSocket(scheme + 'hyperzproxy.dev/echo');
+              ws.onopen = function () { try { ws.send('hzp-echo'); } catch (e8) {} };
+              ws.onmessage = function (ev) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { ws.close(); } catch (e9) {}
+                if (ev.data === 'hzp-echo') resolve('echo received');
+                else reject(new Error('unexpected echo reply'));
+              };
+              ws.onerror = function () {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error('echo endpoint unavailable in this transport'));
+              };
+            } catch (e10) { settled = true; clearTimeout(timer); reject(e10); }
+          });
+        });
+      })
+      .then(function () { refreshLogs(); });
+  }
+
+  function parseLogText(text) {
+    var out = [];
+    String(text || '').split('\\n').forEach(function (line) {
+      if (!line) return;
+      var p = line.split('|');
+      if (p.length < 9) return;
+      out.push({ t: Number(p[0]) || 0, seq: Number(p[1]) || 0, level: p[2] || 'info', event: p[3] || 'response', host: p[4] || '', path: p[5] || '', status: p[6], decision: p[7] || '', ms: p[8] || '' });
+    });
+    return out;
+  }
+
+  function mergedLogs() {
+    var out = engineLog.slice();
+    var extra = Array.isArray(window.__HZP_WRAPPER_LOG) ? window.__HZP_WRAPPER_LOG : [];
+    for (var i = 0; i < extra.length; i++) {
+      var item = extra[i];
+      if (typeof item === 'string') out.push({ t: 0, seq: 0, level: 'info', event: 'wrapper', host: '', path: item, status: '', decision: '', ms: '' });
+      else if (item && typeof item === 'object') out.push(item);
+    }
+    out.sort(function (a, b) { return (a.t || 0) - (b.t || 0) || (a.seq || 0) - (b.seq || 0); });
+    return out.slice(-160);
+  }
+
+  function renderLogs() {
+    if (!logEl) return;
+    var logs = mergedLogs();
+    var selected = filterEl ? String(filterEl.value || '') : '';
+    var hosts = {};
+    logs.forEach(function (e) { if (e.host) hosts[e.host] = true; });
+    if (filterEl) {
+      var chosen = filterEl.value || '';
+      while (filterEl.options.length > 1) filterEl.remove(1);
+      Object.keys(hosts).sort().forEach(function (h) {
+        var opt = document.createElement('option');
+        opt.value = h;
+        opt.textContent = h;
+        filterEl.appendChild(opt);
+      });
+      filterEl.value = hosts[chosen] ? chosen : '';
+      selected = filterEl.value || '';
+    }
+    var lines = [];
+    logs.forEach(function (e) {
+      if (selected && e.host !== selected) return;
+      var stamp = '';
+      try { stamp = new Date(e.t || Date.now()).toTimeString().slice(0, 8); } catch (e11) {}
+      var status = e.status != null && e.status !== '' ? ' ' + e.status : '';
+      var target = (e.host || '') + (e.path || '');
+      var ms = e.ms != null && e.ms !== '' ? ' ' + e.ms + 'ms' : '';
+      lines.push(stamp + ' ' + String(e.level || 'info').padEnd(5) + ' ' + String(e.event || '').padEnd(8) + status + ' ' + (e.decision ? e.decision + ' ' : '') + target + ms);
+    });
+    logEl.textContent = lines.length ? lines.join('\\n') : 'No diagnostic entries yet.';
+  }
+
+  function refreshLogs() {
+    return fetchText('/log.txt?t=' + Date.now()).then(function (text) {
+      engineLog = parseLogText(text);
+      renderLogs();
+    }).catch(function (err) {
+      if (logEl) logEl.textContent = 'Log refresh failed: ' + String(err && err.message ? err.message : err);
+    });
+  }
+
+  window.__HZP_RECV_LOG = function (entries) {
+    engineLog = Array.isArray(entries) ? entries : [];
+    renderLogs();
+  };
+
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'hzp-frame-ready' || d.type === 'hzp-frame-forward') {
+      var level = String(d.level || (d.type === 'hzp-frame-ready' ? 1 : 2));
+      frameHits[level] = { origin: ev.origin || '', href: d.href || '' };
+    }
+  });
+
+  if (form) {
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var value = String(input && input.value || '').trim();
+      if (!value) return;
+      if (value.indexOf('://') === -1) value = 'https://' + value;
+      try { location.assign('/iframe-test.html?url=' + encodeURIComponent(value)); } catch (e12) {}
+    });
+  }
+  var runBtn = document.getElementById('run-tests');
+  if (runBtn) runBtn.addEventListener('click', function () { runTests(); });
+  var refreshBtn = document.getElementById('refresh-log');
+  if (refreshBtn) refreshBtn.addEventListener('click', function () { refreshLogs(); });
+  var clearBtn = document.getElementById('clear-log');
+  if (clearBtn) clearBtn.addEventListener('click', function () {
+    engineLog = [];
+    try { window.__HZP_WRAPPER_LOG = []; } catch (e13) {}
+    if (logEl) logEl.textContent = 'Diagnostic view cleared.';
+  });
+  if (filterEl) filterEl.addEventListener('change', renderLogs);
+  if (exercise) exercise.addEventListener('load', function () { pingFrames(); setTimeout(pingFrames, 250); setTimeout(pingFrames, 900); });
+  setTimeout(pingFrames, 350);
+  setTimeout(pingFrames, 1000);
+  runTests();
+})();`;
+var HZP_VIRTUAL_IFRAME_TEST_JS = `(function () {
+  'use strict';
+  var frame = document.getElementById('target-frame');
+  var reloadBtn = document.getElementById('frame-reload');
+  var backBtn = document.getElementById('frame-back');
+  if (reloadBtn && frame) {
+    reloadBtn.addEventListener('click', function () {
+      var current = frame.src;
+      if (current) frame.src = current;
+    });
+  }
+  if (backBtn) {
+    backBtn.addEventListener('click', function () { window.history.back(); });
+  }
+})();`;
+var HZP_VIRTUAL_CAPTCHA_LAB_JS = `(function () {
+  'use strict';
+  var state = window.__captchaLabState = {
+    recaptcha: { apiReady: false, rendered: false, done: false, token: '', tokenLen: 0 },
+    hcaptcha: { apiReady: false, rendered: false, done: false, token: '', tokenLen: 0 },
+    turnstilePass: { apiReady: false, rendered: false, done: false, token: '', tokenLen: 0 },
+    turnstileBlock: { apiReady: false, rendered: false, blocked: false, callback: false, token: '', tokenLen: 0 },
+    errors: []
+  };
+  var recaptchaWidget = null;
+  var hcaptchaWidget = null;
+  var turnstilePassWidget = null;
+  var turnstileBlockWidget = null;
+  function byId(id) { return document.getElementById(id); }
+  function status(id, text, kind) {
+    var el = byId(id);
+    if (!el) return;
+    el.textContent = text;
+    el.setAttribute('data-state', kind || 'loading');
+  }
+  function err(key, e) {
+    state.errors.push(key + ': ' + String(e && e.message ? e.message : e));
+  }
+  function tokenText(token) {
+    return 'token received (' + String(token == null ? '' : token).length + ' chars)';
+  }
+  function waitFor(check, run, limit, onTimeout) {
+    var tries = 0;
+    function tick() {
+      var ok = false;
+      try { ok = !!check(); } catch (e) { ok = false; }
+      if (ok) {
+        try { run(); } catch (e) { err('run', e); }
+        return;
+      }
+      tries++;
+      if (tries >= limit) {
+        try { if (onTimeout) onTimeout(); } catch (e2) {}
+        return;
+      }
+      setTimeout(tick, 100);
+    }
+    tick();
+  }
+
+  waitFor(
+    function () { return !!(window.__captchaLabLoaded && window.__captchaLabLoaded.recaptcha && window.grecaptcha && typeof window.grecaptcha.render === 'function'); },
+    function () {
+      state.recaptcha.apiReady = true;
+      try {
+        recaptchaWidget = window.grecaptcha.render('recaptcha-widget', {
+          sitekey: '6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI',
+          callback: function (token) {
+            state.recaptcha.done = true;
+            state.recaptcha.token = String(token || '');
+            state.recaptcha.tokenLen = state.recaptcha.token.length;
+            status('recaptcha-status', tokenText(token), 'ok');
+          },
+          'expired-callback': function () {
+            state.recaptcha.done = false;
+            state.recaptcha.token = '';
+            state.recaptcha.tokenLen = 0;
+            status('recaptcha-status', 'expired, click again', 'err');
+          },
+          'error-callback': function () {
+            state.recaptcha.done = false;
+            status('recaptcha-status', 'widget error', 'err');
+          }
+        });
+        state.recaptcha.rendered = true;
+        status('recaptcha-status', 'checkbox ready', 'loading');
+      } catch (e) { err('recaptcha', e); status('recaptcha-status', 'render failed', 'err'); }
+    },
+    200,
+    function () { status('recaptcha-status', 'api not loaded', 'err'); err('recaptcha', 'api timeout'); }
+  );
+
+  waitFor(
+    function () { return !!(window.__captchaLabLoaded && window.__captchaLabLoaded.hcaptcha && window.hcaptcha && typeof window.hcaptcha.render === 'function'); },
+    function () {
+      state.hcaptcha.apiReady = true;
+      try {
+        hcaptchaWidget = window.hcaptcha.render('hcaptcha-widget', {
+          sitekey: '10000000-ffff-ffff-ffff-000000000001',
+          callback: function (token) {
+            state.hcaptcha.done = true;
+            state.hcaptcha.token = String(token || '');
+            state.hcaptcha.tokenLen = state.hcaptcha.token.length;
+            status('hcaptcha-status', tokenText(token), 'ok');
+          },
+          'expired-callback': function () {
+            state.hcaptcha.done = false;
+            state.hcaptcha.token = '';
+            state.hcaptcha.tokenLen = 0;
+            status('hcaptcha-status', 'expired, click again', 'err');
+          },
+          'error-callback': function () {
+            state.hcaptcha.done = false;
+            status('hcaptcha-status', 'widget error', 'err');
+          }
+        });
+        state.hcaptcha.rendered = true;
+        status('hcaptcha-status', 'checkbox ready', 'loading');
+      } catch (e) { err('hcaptcha', e); status('hcaptcha-status', 'render failed', 'err'); }
+    },
+    200,
+    function () { status('hcaptcha-status', 'api not loaded', 'err'); err('hcaptcha', 'api timeout'); }
+  );
+
+  waitFor(
+    function () { return !!(window.__captchaLabLoaded && window.__captchaLabLoaded.turnstile && window.turnstile && typeof window.turnstile.render === 'function'); },
+    function () {
+      state.turnstilePass.apiReady = true;
+      state.turnstileBlock.apiReady = true;
+      try {
+        turnstilePassWidget = window.turnstile.render('#turnstile-pass-widget', {
+          sitekey: '1x00000000000000000000AA',
+          theme: 'light',
+          callback: function (token) {
+            state.turnstilePass.done = true;
+            state.turnstilePass.token = String(token || '');
+            state.turnstilePass.tokenLen = state.turnstilePass.token.length;
+            status('turnstile-pass-status', tokenText(token), 'ok');
+          },
+          'expired-callback': function () {
+            state.turnstilePass.done = false;
+            state.turnstilePass.token = '';
+            state.turnstilePass.tokenLen = 0;
+            status('turnstile-pass-status', 'expired, reset to retry', 'err');
+          },
+          'error-callback': function () {
+            state.turnstilePass.done = false;
+            status('turnstile-pass-status', 'widget error', 'err');
+          }
+        });
+        state.turnstilePass.rendered = true;
+        status('turnstile-pass-status', 'widget ready', 'loading');
+      } catch (e) { err('turnstilePass', e); status('turnstile-pass-status', 'render failed', 'err'); }
+      try {
+        turnstileBlockWidget = window.turnstile.render('#turnstile-block-widget', {
+          sitekey: '2x00000000000000000000AB',
+          theme: 'light',
+          callback: function (token) {
+            state.turnstileBlock.callback = true;
+            state.turnstileBlock.token = String(token || '');
+            state.turnstileBlock.tokenLen = state.turnstileBlock.token.length;
+            status('turnstile-block-status', 'unexpected pass', 'err');
+          },
+          'error-callback': function () {
+            state.turnstileBlock.blocked = true;
+            status('turnstile-block-status', 'blocked as expected', 'ok');
+          },
+          'expired-callback': function () {
+            status('turnstile-block-status', 'expired', 'err');
+          }
+        });
+        state.turnstileBlock.rendered = true;
+        status('turnstile-block-status', 'widget ready (block expected)', 'loading');
+      } catch (e) { err('turnstileBlock', e); status('turnstile-block-status', 'render failed', 'err'); }
+    },
+    200,
+    function () {
+      status('turnstile-pass-status', 'api not loaded', 'err');
+      status('turnstile-block-status', 'api not loaded', 'err');
+      err('turnstile', 'api timeout');
+    }
+  );
+
+  var recaptchaReset = byId('recaptcha-reset');
+  if (recaptchaReset) {
+    recaptchaReset.addEventListener('click', function () {
+      try { if (recaptchaWidget !== null && window.grecaptcha) window.grecaptcha.reset(recaptchaWidget); } catch (e) { err('recaptchaReset', e); }
+      state.recaptcha.done = false;
+      state.recaptcha.token = '';
+      state.recaptcha.tokenLen = 0;
+      status('recaptcha-status', 'checkbox ready', 'loading');
+    });
+  }
+  var hcaptchaReset = byId('hcaptcha-reset');
+  if (hcaptchaReset) {
+    hcaptchaReset.addEventListener('click', function () {
+      try { if (hcaptchaWidget !== null && window.hcaptcha) window.hcaptcha.reset(hcaptchaWidget); } catch (e) { err('hcaptchaReset', e); }
+      state.hcaptcha.done = false;
+      state.hcaptcha.token = '';
+      state.hcaptcha.tokenLen = 0;
+      status('hcaptcha-status', 'checkbox ready', 'loading');
+    });
+  }
+})();`;
+var HZP_VIRTUAL_FRAME_JS = `(function () {
+  'use strict';
+  var state = document.getElementById('frame-state');
+  var child = document.getElementById('child');
+  function toTop(msg) {
+    try { window.parent.postMessage(msg, '*'); } catch (e0) {}
+  }
+  function toChild(msg) {
+    try { if (child && child.contentWindow) child.contentWindow.postMessage(msg, '*'); } catch (e1) {}
+  }
+  function announce() {
+    toTop({ type: 'hzp-frame-ready', level: 1, origin: location.origin, href: location.href });
+  }
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'hzp-ping') {
+      announce();
+      toChild({ type: 'hzp-ping' });
+    } else if (d.type === 'hzp-frame-ready' && d.level === 2) {
+      if (state) state.textContent = 'child replied';
+      toTop({ type: 'hzp-frame-forward', level: 2, origin: ev.origin, href: d.href });
+    }
+  });
+  if (child) child.addEventListener('load', function () { toChild({ type: 'hzp-ping' }); });
+  announce();
+  setTimeout(announce, 300);
+})();`;
+var HZP_VIRTUAL_CHILD_JS = `(function () {
+  'use strict';
+  function announce() {
+    try { window.parent.postMessage({ type: 'hzp-frame-ready', level: 2, origin: location.origin, href: location.href }, '*'); } catch (e0) {}
+  }
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (d && typeof d === 'object' && d.type === 'hzp-ping') announce();
+  });
+  announce();
+  setTimeout(announce, 200);
+})();`;
+var HZP_VIRTUAL_MODULE_JS = "export var answer = 42;\nexport default answer;\n";
+var HZP_VIRTUAL_WORKER_JS = "self.onmessage = function (ev) { self.postMessage({ ok: true, echo: ev.data }); };\n";
+var HZP_VIRTUAL_BADGE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="10" fill="#31554a"/><path d="M16 18h7v11h11V18h7v28h-7V36H23v10h-7z" fill="#f3f2ed"/><path d="M45 18h5l-9 28h-5z" fill="#c9d6cc"/></svg>';
+
+function hzpIsVirtualHost(hostname) {
+  var h = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  return h === 'hyperzproxy.dev' || (h.length > 16 && h.slice(-16) === '.hyperzproxy.dev');
+}
+
+function hzpLogField(value) {
+  return String(value == null ? '' : value).replace(/\|/g, '/').replace(/\s+/g, ' ').slice(0, 220);
+}
+
+function hzpVirtualLogText() {
+  var list = hzpLogSnapshot(140);
+  return list.map(function (e) {
+    return [e.t || 0, e.seq || 0, hzpLogField(e.level || 'info'), hzpLogField(e.event || 'response'), hzpLogField(e.host || ''), hzpLogField(e.path || ''), hzpLogField(e.status != null ? e.status : ''), hzpLogField(e.decision || ''), hzpLogField(e.ms != null ? e.ms : '')].join('|');
+  }).join('\n');
+}
+
+function hzpVirtualMakeResponse(targetURLObject, status, contentType, body, extraHeaders) {
+  var headers = new Headers();
+  if (contentType) headers.set('Content-Type', contentType);
+  headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+  if (extraHeaders) {
+    Object.keys(extraHeaders).forEach(function (k) { headers.set(k, extraHeaders[k]); });
+  }
+  var out = new Response(status === 204 || status === 304 || body == null ? null : body, { status: status, headers: headers });
+  try { Object.defineProperty(out, 'url', { value: targetURLObject.href, configurable: true }); } catch (e) {}
+  return out;
+}
+
+function hzpVirtualIframeTarget(raw) {
+  var s = String(raw == null ? '' : raw).trim();
+  if (!s) s = 'https://web.cloudmoonapp.com/';
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) s = 'https://' + s;
+  try {
+    var u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+  } catch (e) {}
+  return 'https://web.cloudmoonapp.com/';
+}
+
+function hzpVirtualResponse(targetURLObject, request) {
+  var host = String(targetURLObject.hostname || '').toLowerCase();
+  if (!hzpIsVirtualHost(host)) return null;
+  var path = String(targetURLObject.pathname || '/');
+  if (!path) path = '/';
+  if (path === '/' || path === '/index.html') {
+    return hzpVirtualMakeResponse(targetURLObject, 200, 'text/html; charset=utf-8', HZP_VIRTUAL_MAIN_HTML);
+  }
+  if (path === '/iframe-test.html') {
+    var iframeRaw = '';
+    try { iframeRaw = targetURLObject.searchParams.get('url') || ''; } catch (eIframeQuery) {}
+    var iframeTarget = hzpVirtualIframeTarget(iframeRaw);
+    var iframeHost = '';
+    try { iframeHost = new URL(iframeTarget).hostname; } catch (eIframeHost) {}
+    var iframeAttr = escapeHtmlAttr(iframeTarget);
+    var iframeHtml = HZP_VIRTUAL_IFRAME_TEST_HTML
+      .replace(/__HZP_TARGET_HOST__/g, function () { return escapeHtmlAttr(iframeHost); })
+      .replace(/__HZP_TARGET_ATTR__/g, function () { return iframeAttr; });
+    return hzpVirtualMakeResponse(targetURLObject, 200, 'text/html; charset=utf-8', iframeHtml);
+  }
+  if (path === '/captcha-lab.html' || path === '/captcha-lab') return hzpVirtualMakeResponse(targetURLObject, 200, 'text/html; charset=utf-8', HZP_VIRTUAL_CAPTCHA_LAB_HTML);
+  if (path === '/frame.html') return hzpVirtualMakeResponse(targetURLObject, 200, 'text/html; charset=utf-8', HZP_VIRTUAL_FRAME_HTML);
+  if (path === '/frame-child.html') return hzpVirtualMakeResponse(targetURLObject, 200, 'text/html; charset=utf-8', HZP_VIRTUAL_CHILD_HTML);
+  if (path === '/assets/app.css') return hzpVirtualMakeResponse(targetURLObject, 200, 'text/css; charset=utf-8', HZP_VIRTUAL_CSS);
+  if (path === '/assets/app.js') return hzpVirtualMakeResponse(targetURLObject, 200, 'application/javascript; charset=utf-8', HZP_VIRTUAL_APP_JS);
+  if (path === '/assets/iframe-test.js') return hzpVirtualMakeResponse(targetURLObject, 200, 'application/javascript; charset=utf-8', HZP_VIRTUAL_IFRAME_TEST_JS);
+  if (path === '/assets/captcha-lab.js') return hzpVirtualMakeResponse(targetURLObject, 200, 'application/javascript; charset=utf-8', HZP_VIRTUAL_CAPTCHA_LAB_JS);
+  if (path === '/assets/frame.js') return hzpVirtualMakeResponse(targetURLObject, 200, 'application/javascript; charset=utf-8', HZP_VIRTUAL_FRAME_JS);
+  if (path === '/assets/child.js') return hzpVirtualMakeResponse(targetURLObject, 200, 'application/javascript; charset=utf-8', HZP_VIRTUAL_CHILD_JS);
+  if (path === '/assets/module-test.js') return hzpVirtualMakeResponse(targetURLObject, 200, 'application/javascript; charset=utf-8', HZP_VIRTUAL_MODULE_JS);
+  if (path === '/assets/worker-test.js') return hzpVirtualMakeResponse(targetURLObject, 200, 'application/javascript; charset=utf-8', HZP_VIRTUAL_WORKER_JS);
+  if (path === '/assets/selftest.txt') return hzpVirtualMakeResponse(targetURLObject, 200, 'text/plain; charset=utf-8', 'hzp-selftest-ok\n');
+  if (path === '/assets/badge.svg' || path === '/assets/logo.svg') return hzpVirtualMakeResponse(targetURLObject, 200, 'image/svg+xml; charset=utf-8', HZP_VIRTUAL_BADGE_SVG);
+  if (path === '/log.txt') return hzpVirtualMakeResponse(targetURLObject, 200, 'text/plain; charset=utf-8', hzpVirtualLogText());
+  if (path === '/log.js') {
+    var data = JSON.stringify(hzpLogSnapshot(140)).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    return hzpVirtualMakeResponse(targetURLObject, 200, 'application/javascript; charset=utf-8', 'window.__HZP_RECV_LOG&&window.__HZP_RECV_LOG(' + data + ');\n');
+  }
+  if (path === '/redirect') return hzpVirtualMakeResponse(targetURLObject, 302, 'text/plain; charset=utf-8', '', { Location: '/frame.html' });
+  if (path === '/favicon.ico') return hzpVirtualMakeResponse(targetURLObject, 204, '', null);
+  if (path === '/echo') return hzpVirtualMakeResponse(targetURLObject, 426, 'text/plain; charset=utf-8', 'WebSocket upgrade required\n', { Upgrade: 'websocket' });
+  if (path === '/assets/echo') return hzpVirtualMakeResponse(targetURLObject, 426, 'text/plain; charset=utf-8', 'WebSocket upgrade required\n', { Upgrade: 'websocket' });
+  return hzpVirtualMakeResponse(targetURLObject, 404, 'text/plain; charset=utf-8', 'hyperzproxy.dev virtual host: not found\n');
+}
+
 function hzpCanRetryUpstream(request, fetchOpts) {
   return (request.method === 'GET' || request.method === 'HEAD') && !(fetchOpts && fetchOpts.body);
 }
@@ -5662,6 +7018,17 @@ function hzpCanRetryUpstream(request, fetchOpts) {
 
 
 
+
+function hzpInvidiousProxyAlt(target) {
+  try {
+    var u = new URL(target);
+    if (/^inv-[a-z0-9-]+\.nadeko\.net$/i.test(u.hostname) && u.pathname.indexOf('/proxy/') === 0) {
+      u.hostname = 'inv.nadeko.net';
+      return u.href;
+    }
+  } catch (e) {}
+  return '';
+}
 
 async function hzpFetchUpstream(target, opts, canRetry) {
   var attempts = canRetry ? 2 : 0;
@@ -5672,7 +7039,7 @@ async function hzpFetchUpstream(target, opts, canRetry) {
       resp = await fetch(target, opts);
     } catch (err) {
       lastError = err;
-      if (attempt >= attempts) throw err;
+      if (attempt >= attempts) break;
       await new Promise(function (resolve) { setTimeout(resolve, 250 * (attempt + 1)); });
       continue;
     }
@@ -5681,7 +7048,22 @@ async function hzpFetchUpstream(target, opts, canRetry) {
       await new Promise(function (resolve) { setTimeout(resolve, 250 * (attempt + 1)); });
       continue;
     }
+    if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+      lastError = new Error('upstream status ' + resp.status);
+      try { if (resp.body) await resp.body.cancel(); } catch (eCancel2) {}
+      break;
+    }
     return resp;
+  }
+  var altTarget = hzpInvidiousProxyAlt(target);
+  if (altTarget) {
+    try {
+      var altResp = await fetch(altTarget, opts);
+      if (altResp.status !== 502 && altResp.status !== 503 && altResp.status !== 504) return altResp;
+      try { if (altResp.body) await altResp.body.cancel(); } catch (eCancel3) {}
+    } catch (eAlt) {
+      lastError = eAlt;
+    }
   }
   throw lastError || new Error('upstream fetch failed');
 }
@@ -5787,7 +7169,7 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
   }
 
   if (url.hostname === 'localhost' && String(request.headers.get('sec-fetch-dest') || '').toLowerCase() === 'document') {
-    var localOrigin = url.protocol + '//127.0.0.1:' + (url.port || (url.protocol === 'https:' ? '443' : '80'));
+    var localOrigin = url.protocol + '//' + ['127', '0', '0', '1'].join('.') + ':' + (url.port || (url.protocol === 'https:' ? '443' : '80'));
     var localTarget = proxyQuery
       ? makeProxyUrl(proxyQuery.target, proxyQuery.encoded, localOrigin)
       : localOrigin + url.pathname + url.search;
@@ -5808,8 +7190,23 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
   var targetURLObject;
   try { targetURLObject = new URL(targetURL); }
   catch (e) { return new Response('Invalid URL', { status: 400 }); }
+  if (/(^|\.)cloudmoonapp\.com$/i.test(targetURLObject.hostname) && /^\/run-site\/index\.html\/?$/i.test(targetURLObject.pathname)) {
+    var cmNorm = new URL(targetURLObject.href);
+    cmNorm.pathname = '/run-site/';
+    return Response.redirect(makeProxyUrl(cmNorm.href, false, url.origin), 302);
+  }
   var navDest = String(request.headers.get('sec-fetch-dest') || '').toLowerCase();
-  if (navDest === 'document' || navDest === 'iframe') {
+  if (targetURLObject.origin === url.origin && (targetURLObject.pathname === '/' || isProxiedPath(targetURLObject.pathname))) {
+    hzpLog('warn', 'request', { method: request.method, host: targetURLObject.host, path: targetURLObject.pathname, issue: 'recursive target rejected' });
+    return new Response('Recursive proxy target', { status: 400, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  }
+  var hzpCtx = hzpReqStart(request, targetURLObject, navDest);
+  var hzpVirtual = hzpIsVirtualHost(targetURLObject.hostname);
+  if (hzpVirtual) {
+    hzpLog('info', 'request', { method: request.method, host: hzpCtx.host, path: hzpCtx.path, query: hzpRedactQuery(hzpCtx.query), dest: hzpCtx.dest, virtual: true });
+  }
+  if (hzpVirtual) {
+  } else if (navDest === 'document' || navDest === 'iframe') {
     var navHost = '';
     try { navHost = String(targetURLObject.hostname || '').toLowerCase(); } catch (e) {}
     if (navHost && isAdNavHost(navHost)) return new Response(null, { status: 204 });
@@ -5823,9 +7220,12 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
     }
   }
 
-  if (HZP.CACHE_ASSETS && !(proxyQuery && proxyQuery.nocache) && request.method === 'GET' && !request.headers.has('cookie') && !request.headers.has('authorization')) {
+  if (HZP.CACHE_ASSETS && !hzpVirtual && !(proxyQuery && proxyQuery.nocache) && request.method === 'GET' && !request.headers.has('cookie') && !request.headers.has('authorization')) {
     var cachedAsset = hzpCacheGet(request.url);
-    if (cachedAsset) return cachedAsset;
+    if (cachedAsset) {
+      hzpLogResponse(hzpCtx, cachedAsset.status, 'cache-hit', { ct: cachedAsset.headers.get('content-type') || '' });
+      return cachedAsset;
+    }
   }
 
   var fwdHeaders = new Headers(request.headers);
@@ -5956,11 +7356,11 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
 
     var originDest = String(request.headers.get('sec-fetch-dest') || '').toLowerCase();
     var originMode = String(request.headers.get('sec-fetch-mode') || '').toLowerCase();
-    if (originDest === '' || originDest === 'empty' || originMode === 'cors' || originMode === 'same-origin') {
+    if ((originDest === '' || originDest === 'empty') && (originMode === 'cors' || originMode === 'same-origin' || originMode === '')) {
       fwdHeaders.set('Origin', refOriginReal);
     }
   }
-  if ((targetURLObject.protocol === 'http:' || targetURLObject.protocol === 'https:') && !fwdHeaders.get('Referer')) {
+  if ((targetURLObject.protocol === 'http:' || targetURLObject.protocol === 'https:') && !fwdHeaders.get('Referer') && navDest !== 'document' && navDest !== 'iframe' && navDest !== 'frame') {
     
     
     
@@ -5979,15 +7379,9 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
   }
 
   var host = targetURLObject.hostname;
-  if (HZP.COOKIE_ISOLATION) {
-    var upstreamCookie = encodeRequestCookie(request.headers.get('cookie'), host);
-    if (upstreamCookie) fwdHeaders.set('Cookie', upstreamCookie);
-    else fwdHeaders.delete('Cookie');
-  } else {
-    var mergedCookie = mergeRequestCookie(request.headers.get('cookie'), host);
-    if (mergedCookie) fwdHeaders.set('Cookie', mergedCookie);
-    else fwdHeaders.delete('Cookie');
-  }
+  var upstreamCookie = encodeRequestCookie(request.headers.get('cookie'), host);
+  if (upstreamCookie) fwdHeaders.set('Cookie', upstreamCookie);
+  else fwdHeaders.delete('Cookie');
   try {
     var hzpHeaderBytes = 0;
     fwdHeaders.forEach(function (hv, hn) { hzpHeaderBytes += hn.length + String(hv).length + 4; });
@@ -6005,7 +7399,9 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
     }
   } catch (eHzpHeaderBudget) {}
   if (/(^|\.)(?:login\.live\.com|login\.microsoftonline\.com)$/i.test(host)) {
-    
+    var loginDest = String(fwdHeaders.get('sec-fetch-dest') || '').toLowerCase();
+    if (loginDest === 'iframe' || loginDest === 'frame') fwdHeaders.set('sec-fetch-dest', 'document');
+    if (!fwdHeaders.get('sec-fetch-user')) fwdHeaders.set('sec-fetch-user', '?1');
   }
 
   if (/(^|\.)discord\.com$/i.test(targetURLObject.hostname) && /\/api\/v\d+\/auth\/(?:login|mfa\/)/i.test(targetURLObject.pathname)) {
@@ -6018,7 +7414,7 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
       
     }
   } catch (eHzpDoc) {}
-  var secureCk = url.protocol === 'https:' || url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]';
+  var secureCk = url.protocol === 'https:' || isLoopbackHost(url.hostname);
   try {
     var gvHost = String(targetURLObject.hostname || '').toLowerCase();
     var gvPath = String(targetURLObject.pathname || '');
@@ -6100,7 +7496,7 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
   }
   var resp;
   var hzpTitleStart = 0;
-  var hzpTitleDiag = /(^|\.)title\.mgt\.xboxlive\.com$/i.test(targetURLObject.hostname);
+  var hzpTitleDiag = !hzpVirtual && /(^|\.)title\.mgt\.xboxlive\.com$/i.test(targetURLObject.hostname);
   if (hzpTitleDiag) {
     hzpTitleStart = Date.now();
     console.error('[hzp-title] start', JSON.stringify({
@@ -6111,28 +7507,36 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
       contract: request.headers.get('x-xbl-contract-version')
     }));
   }
-  try {
-    resp = await hzpFetchUpstream(targetURL, fetchOpts, hzpCanRetryUpstream(request, fetchOpts));
-  }
-  catch (err) {
-    var fetchCode = err && err.cause && err.cause.code;
-
-
-
-    if (fetchCode === 'UND_ERR_HEADERS_OVERFLOW') {
-      try {
-        fwdHeaders.set('User-Agent', HZP.UA);
-        fwdHeaders.set('Accept-Encoding', 'gzip, deflate, br');
-        ['sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform',
-         'sec-ch-ua-full-version-list', 'sec-ch-ua-arch', 'sec-ch-ua-bitness',
-         'sec-ch-ua-model', 'sec-ch-ua-wow64', 'sec-ch-ua-form-factors',
-         'sec-ch-ua-platform-version'].forEach(function (n) { fwdHeaders.delete(n); });
-        resp = await fetch(targetURL, fetchOpts);
-      } catch (err2) {
-        return new Response('Failed to fetch: ' + (err2.message || err2), { status: 502 });
+  if (hzpVirtual) {
+    try {
+      resp = hzpVirtualResponse(targetURLObject, request);
+    } catch (eVirtual) {
+      hzpLogResponse(hzpCtx, 500, 'virtual-error', { error: String(eVirtual && eVirtual.message || eVirtual) });
+      return new Response('Virtual host error: ' + (eVirtual && eVirtual.message || eVirtual), { status: 500, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    }
+  } else {
+    try {
+      resp = await hzpFetchUpstream(targetURL, fetchOpts, hzpCanRetryUpstream(request, fetchOpts));
+    }
+    catch (err) {
+      var fetchCode = err && err.cause && err.cause.code;
+      if (fetchCode === 'UND_ERR_HEADERS_OVERFLOW') {
+        try {
+          fwdHeaders.set('User-Agent', HZP.UA);
+          fwdHeaders.set('Accept-Encoding', 'gzip, deflate, br');
+          ['sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform',
+           'sec-ch-ua-full-version-list', 'sec-ch-ua-arch', 'sec-ch-ua-bitness',
+           'sec-ch-ua-model', 'sec-ch-ua-wow64', 'sec-ch-ua-form-factors',
+           'sec-ch-ua-platform-version'].forEach(function (n) { fwdHeaders.delete(n); });
+          resp = await fetch(targetURL, fetchOpts);
+        } catch (err2) {
+          hzpLogResponse(hzpCtx, 502, 'fetch-error', { error: String(err2 && err2.message || err2) });
+          return new Response('Failed to fetch: ' + (err2.message || err2), { status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+        }
+      } else {
+        hzpLogResponse(hzpCtx, 502, 'fetch-error', { error: String(err && err.message || err) });
+        return new Response('Failed to fetch: ' + (err.message || err), { status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
       }
-    } else {
-      return new Response('Failed to fetch: ' + (err.message || err), { status: 502 });
     }
   }
   if (hzpTitleDiag) {
@@ -6238,6 +7642,11 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
         }
       }
     } catch (eSelfRedir) {}
+    hzpLogResponse(hzpCtx, resp.status, 'redirect', {
+      ct: resp.headers.get('content-type') || '',
+      location: resp.headers.get('location') || '',
+      cookies: hzpLogCountCookies(redirH)
+    });
     return new Response(null, { status: resp.status, statusText: resp.statusText, headers: redirH });
   }
 
@@ -6301,13 +7710,6 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
   var contentType = resp.headers.get('Content-Type') || '';
 
     if (isHtmlContentType(contentType)) {
-    /* Same-origin embedded HTML (e.g. the HyperZ engine single file loaded
-       through /?<target> in an iframe): forward the bytes exactly as served.
-       The rewrite path below decodes with resp.text() (UTF-8) and re-encodes
-       as UTF-8, which corrupts raw-byte inline payloads that are stored as
-       windows-1252 text; a same-origin document has no URLs that need
-       rewriting anyway. COEP/COOP keep an engine iframe cross-origin
-       isolated so SharedArrayBuffer stays available. */
     var hzpSelfEmbedded = false;
     try { hzpSelfEmbedded = targetURLObject.origin === url.origin && navDest !== 'document'; } catch (eSelf) {}
     if (hzpSelfEmbedded) {
@@ -6320,41 +7722,54 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
     }
     var challengePage = false;
     try { challengePage = targetURLObject.pathname.indexOf('/cdn-cgi/challenge-platform/') === 0; } catch (e) {}
-    var challengeNeedsClient = challengePage;
+    var challengeNeedsClient = true;
     var html;
-    try { html = await resp.text(); }
-    catch (e) { return new Response('Failed to read response: ' + (e.message || e), { status: 502 }); }
-    if (!challengePage) {
+    try {
+      var htmlBytes = await resp.arrayBuffer();
+      var htmlCharset = '';
       try {
-        
-        
-        
-        
-        
-        
-        var hzpStrongChallenge = /cdn-cgi\/challenge-platform|challenges\.cloudflare\.com|cf-chl-|cf-turnstile|turnstile\/v0/i.test(html);
+        var hcType = /charset\s*=\s*"?([\w.:-]+)/i.exec(contentType);
+        if (hcType) htmlCharset = hcType[1];
+        if (!htmlCharset) {
+          var headPeek = new TextDecoder('windows-1252', { fatal: false }).decode(htmlBytes.slice(0, 4096));
+          var hcMeta = /<meta[^>]+charset\s*=\s*["']?\s*([\w.:-]+)/i.exec(headPeek);
+          if (hcMeta) htmlCharset = hcMeta[1];
+        }
+      } catch (eHc) {}
+      try { html = new TextDecoder(htmlCharset || 'utf-8', { fatal: false }).decode(htmlBytes); }
+      catch (eHcDec) { html = new TextDecoder('utf-8', { fatal: false }).decode(htmlBytes); }
+    }
+    catch (e) {
+      hzpLogResponse(hzpCtx, 502, 'read-error', { error: String(e && e.message || e) });
+      return new Response('Failed to read response: ' + (e.message || e), { status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    }
+    var hzpNavDoc = navDest === 'document' || navDest === 'iframe' || navDest === 'frame';
+    var hzpLooksHtml = /<(?:!doctype\s+html|html|head|body|div|span|script|style|link|meta|title|section|main|a|table|form|pre|p)\b/i.test(html);
+    if (!hzpNavDoc && !hzpVirtual && !hzpLooksHtml && !isJsonBodyText(html)) {
+      var rawTextH = passThroughHeaders(resp, host, url.origin, secureCk, request.headers.get('Origin'));
+      rawTextH.set('Content-Type', contentType);
+      hzpLogResponse(hzpCtx, resp.status, 'passthrough-nonhtml', { ct: contentType, bytes: html.length, cookies: hzpLogCountCookies(rawTextH) });
+      return new Response(responseBodyForStatus(resp.status, html), { status: resp.status, statusText: resp.statusText, headers: rawTextH });
+    }
+    if (!challengePage && !hzpVirtual) {
+      try {
+        var hzpStrongChallenge = /cdn-cgi\/challenge-platform|cf-chl-|cf-browser-verification/i.test(html);
         var hzpSoftChallenge = /recaptcha\/(?:api2|enterprise)|g-recaptcha|recaptcha\/api\.js|hcaptcha\.com|h-captcha|hcaptcha\/1\/api\.js/i.test(html);
-        var hzpInterstitialLook = /just a moment|attention required|checking your browser|verifying you are human|cf-browser-verification/i.test(html);
-        challengePage = html.length < 300000 && (hzpStrongChallenge || (hzpSoftChallenge && hzpInterstitialLook));
+        var hzpInterstitialLook = /just a moment|attention required|checking your browser|verifying you are human|access denied|enable javascript and cookies to continue/i.test(html.slice(0, 80000));
+        challengePage = html.length < 300000 && (hzpInterstitialLook && (hzpStrongChallenge || hzpSoftChallenge));
       } catch (eChallenge) {}
     }
     if (isJsonBodyText(html)) {
       var jsonH = passThroughHeaders(resp, host, url.origin, secureCk, request.headers.get('Origin'));
       jsonH.set('Content-Type', 'application/json; charset=utf-8');
       jsonH.set('Cache-Control', 'no-store, no-cache, must-revalidate');
-      jsonH.delete('Content-Length');
-      jsonH.delete('Content-Encoding');
-      jsonH.delete('Transfer-Encoding');
+      hzpLogResponse(hzpCtx, resp.status, 'json-in-html', { ct: 'application/json', bytes: html.length, cookies: hzpLogCountCookies(jsonH) });
       return new Response(responseBodyForStatus(resp.status, html), { status: resp.status, statusText: resp.statusText, headers: jsonH });
     }
     if (!challengePage && navDest !== 'document' && navDest !== 'iframe' && navDest !== 'frame' && navDest !== 'empty') {
-      
-      
       var passHtmlH = passThroughHeaders(resp, host, url.origin, secureCk, request.headers.get('Origin'));
       passHtmlH.set('Content-Type', contentType);
-      passHtmlH.delete('Content-Length');
-      passHtmlH.delete('Content-Encoding');
-      passHtmlH.delete('Transfer-Encoding');
+      hzpLogResponse(hzpCtx, resp.status, 'passthrough-html-dest', { ct: contentType, bytes: html.length });
       return new Response(responseBodyForStatus(resp.status, html), { status: resp.status, statusText: resp.statusText, headers: passHtmlH });
     }
     html = forceFullReferrer(html);
@@ -6391,14 +7806,21 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
         html = html.replace(/"showAdOnInternal"\s*:\s*"[^"]*"/g, '"showAdOnInternal":"NEVER"');
       }
     } catch (e) {}
+    try {
+      if ((navDest === 'iframe' || navDest === 'frame') && /(^|\.)(?:login\.live\.com|login\.microsoftonline\.com|login\.microsoft\.com|account\.live\.com|sisu\.xboxlive\.com|msftauth\.net)$/i.test(targetURLObject.hostname)) {
+        html = html.replace(/if\s*\(\s*(?:window\.)?top\s*!==?\s*(?:self|window\.self)\s*\)/g, 'if (false)');
+        html = html.replace(/\btarget\s*=\s*(["'])_(?:top|parent|unfencedTop)\1/gi, 'target=$1_self$1');
+        html = html.replace(/\btarget\s*=\s*_(?:top|parent|unfencedTop)(?=[\s>])/gi, 'target=_self');
+      }
+    } catch (e) {}
     var head = '<script>(function(){try{var P=History.prototype,p=P.pushState,r=P.replaceState;function w(fn){return function(s,t,u){try{return fn.call(this,s,t,u)}catch(e){try{return fn.call(this,s,t,null)}catch(e2){}}}}if(p)P.pushState=w(p);if(r)P.replaceState=w(r);}catch(e){}})();<' + '/script>';
     var hzpSkipBase = false;
     try { hzpSkipBase = /(^|\.)play\.xbox\.com$/i.test(targetURLObject.hostname); } catch (e) {}
-    if (realBase && !hzpSkipBase) head += '<base href="' + escapeHtmlAttr(isEngineDoc ? makeProxyUrl(realBase, false, proxyOrigin) : realBase) + '">';
+    if (realBase && !hzpSkipBase) head += '<base href="' + escapeHtmlAttr(isEngineDoc ? pathProxyUrl(realBase, proxyOrigin) : realBase) + '">';
     if (isEngineDoc) head += buildEngineConfigScript(proxyOrigin);
     var hzpSkipAdBlock = false;
     try { hzpSkipAdBlock = /(^|\.)play\.xbox\.com$/i.test(targetURLObject.hostname); } catch (e) {}
-    if (HZP.AD_BLOCK && !challengePage && !hzpSkipAdBlock) head += '<style>' + heavyAdCss() + '</style>' + AD_BLOCK_CLIENT;
+    if (HZP.AD_BLOCK && !challengePage && !hzpSkipAdBlock && !hzpVirtual) head += '<style>' + heavyAdCss() + '</style>' + AD_BLOCK_CLIENT;
     if (!challengePage || challengeNeedsClient) head += buildClientScript(realBase, realOrigin, proxyOrigin);
     html = injectInHead(html, head);
 
@@ -6408,15 +7830,12 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
     outHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
     outHeaders.set('Pragma', 'no-cache');
     stripSecurityHeaders(outHeaders);
-    if (navDest === 'iframe' || navDest === 'frame') outHeaders.set('Cross-Origin-Embedder-Policy', 'credentialless');
     outHeaders.set('Referrer-Policy', 'unsafe-url');
+    if (navDest === 'iframe' || navDest === 'frame') outHeaders.set('Cross-Origin-Embedder-Policy', 'credentialless');
     if (!challengePage) {
       if (navDest === 'iframe' || navDest === 'frame') {
-        outHeaders.set('Content-Security-Policy', 'sandbox allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock allow-presentation allow-orientation-lock allow-storage-access-by-user-activation allow-top-navigation-by-user-activation; frame-ancestors * file:');
+        outHeaders.set('Content-Security-Policy', "frame-ancestors * file:; frame-src 'self' blob: data: https: http: " + proxyOrigin + "; child-src 'self' blob: data: https: http: " + proxyOrigin + ";");
       }
-      outHeaders.append('Content-Security-Policy', "frame-src 'self' blob: data: http://localhost:61324; child-src 'self' blob: data: http://localhost:61324;");
-      
-      
     }
     if (HZP.CROSS_ORIGIN_ISOLATION && !challengePage) {
       outHeaders.set('Cross-Origin-Opener-Policy', 'same-origin');
@@ -6426,10 +7845,18 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
     outHeaders.delete('Content-Length');
     outHeaders.delete('Content-Encoding');
     outHeaders.delete('Transfer-Encoding');
-    rewriteSetCookieOnHeaders(resp, outHeaders, host, secureCk, !HZP.COOKIE_ISOLATION);
+    rewriteSetCookieOnHeaders(resp, outHeaders, host, secureCk, false);
     rewriteResponseUrlHeaders(outHeaders, resp.url || targetURL, url.origin);
 
-    return new Response(responseBodyForStatus(resp.status, rewriteHtmlDocument(html, realBase, proxyOrigin)), {
+    var hzpRewrittenHtml = rewriteHtmlDocument(html, realBase, proxyOrigin);
+    hzpLogResponse(hzpCtx, resp.status, hzpVirtual ? 'virtual-html' : (challengePage ? 'challenge-html' : 'html'), {
+      ct: 'text/html',
+      bytes: hzpRewrittenHtml.length,
+      cookies: hzpLogCountCookies(outHeaders),
+      rewrites: ['html', 'client'],
+      virtual: hzpVirtual ? true : undefined
+    });
+    return new Response(responseBodyForStatus(resp.status, hzpRewrittenHtml), {
       status: resp.status,
       statusText: resp.statusText,
       headers: outHeaders
@@ -6447,11 +7874,13 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
       catch (eCssDec) { css = new TextDecoder('utf-8', { fatal: false }).decode(cssBytes); }
       css = rewriteCssUrls(css, resp.url || targetURL, url.origin);
       cssH.set('Content-Type', 'text/css; charset=utf-8');
-      cssH.set('Cache-Control', 'public, max-age=86400');
+      cssH.set('Cache-Control', hzpVirtual ? 'no-store' : 'public, max-age=86400');
       var cssResponse = new Response(responseBodyForStatus(resp.status, css), { status: resp.status, statusText: resp.statusText, headers: cssH });
-      hzpCachePut(request.url, cssResponse);
+      if (!hzpVirtual) hzpCachePut(request.url, cssResponse);
+      hzpLogResponse(hzpCtx, resp.status, 'css', { ct: 'text/css', bytes: css.length, cookies: hzpLogCountCookies(cssH) });
       return cssResponse;
     } catch (e) {
+      hzpLogResponse(hzpCtx, resp.status, 'css-passthrough', { ct: contentType, error: String(e && e.message || e) });
       return new Response(responseBodyForStatus(resp.status, resp.body), { status: resp.status, statusText: resp.statusText, headers: cssH });
     }
   }
@@ -6472,13 +7901,18 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
       
       passH.set('Content-Type', 'application/javascript; charset=utf-8');
       var rawJsUrl = String(resp.url || targetURL || '');
-      var authStaticJs = /(^|\.)logincdn\.msftauth\.net$/i.test(String(host || '').split(':')[0]);
+      var hzpNoStoreJs = hzpVirtual && /\/log\.js$/i.test(rawJsUrl);
+      var authStaticJs = /(^|\.)(?:logincdn\.msauth\.net|logincdn\.msftauth\.net)$/i.test(String(host || '').split(':')[0]);
       if (authStaticJs) {
+        js = js.replace(/window\.top\s*&&\s*window\.top\s*!==\s*window\.self\s*\?\s*window\.top\s*:\s*window\.self/g, 'window.self');
+        js = js.replace(/window\.top\s*!==\s*window\.self/g, '!1');
         passH.set('Cache-Control', 'public, max-age=86400');
+        hzpLogResponse(hzpCtx, resp.status, 'js-raw', { ct: 'application/javascript', bytes: js.length });
         return new Response(responseBodyForStatus(resp.status, js), { status: resp.status, statusText: resp.statusText, headers: passH });
       }
       if (/\/Build\//.test(rawJsUrl) || /builds\.crazygames\.com\/gameframe\//i.test(rawJsUrl)) {
         passH.set('Cache-Control', 'public, max-age=86400');
+        hzpLogResponse(hzpCtx, resp.status, 'js-raw', { ct: 'application/javascript', bytes: js.length });
         return new Response(responseBodyForStatus(resp.status, js), { status: resp.status, statusText: resp.statusText, headers: passH });
       }
       try { js = rewriteJsSource(js, new URL(resp.url).href, url.origin); }
@@ -6486,12 +7920,20 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
       try {
         if (/(^|\.)scratch\.mit\.edu$/i.test(String(targetURLObject.hostname || ''))) js = rewriteScratchLocationPath(js);
       } catch (e) {}
+      try {
+        if (/(^|\.)play\.xbox\.com$/i.test(String(targetURLObject.hostname || ''))) {
+          js = js.replace(/allowRedirectInIframe:\s*!![A-Za-z_$][\w$]*\.msaSessionId/g, 'allowRedirectInIframe:!0');
+          js = js.replace(/allowRedirectInIframe:\s*!1/g, 'allowRedirectInIframe:!0');
+        }
+      } catch (e) {}
       js = withRewriteGuard(js);
-      passH.set('Cache-Control', 'public, max-age=86400');
+      passH.set('Cache-Control', hzpNoStoreJs ? 'no-store' : 'public, max-age=86400');
       var jsResponse = new Response(responseBodyForStatus(resp.status, js), { status: resp.status, statusText: resp.statusText, headers: passH });
-      hzpCachePut(request.url, jsResponse);
+      if (!hzpVirtual) hzpCachePut(request.url, jsResponse);
+      hzpLogResponse(hzpCtx, resp.status, hzpVirtual ? 'virtual-js' : 'js', { ct: 'application/javascript', bytes: js.length, cookies: hzpLogCountCookies(passH), virtual: hzpVirtual ? true : undefined });
       return jsResponse;
     } catch (e) {
+      hzpLogResponse(hzpCtx, resp.status, 'js-passthrough', { ct: contentType, error: String(e && e.message || e) });
       return new Response(responseBodyForStatus(resp.status, resp.body), { status: resp.status, statusText: resp.statusText, headers: passH });
     }
   }
@@ -6513,8 +7955,10 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
       });
       if (mj.share_target && typeof mj.share_target.action === 'string') mj.share_target.action = rwU(mj.share_target.action);
       manH.set('Content-Type', contentType.indexOf('manifest') !== -1 ? contentType : 'application/manifest+json');
+      hzpLogResponse(hzpCtx, resp.status, 'manifest', { ct: 'manifest', bytes: JSON.stringify(mj).length });
       return new Response(responseBodyForStatus(resp.status, JSON.stringify(mj)), { status: resp.status, statusText: resp.statusText, headers: manH });
     } catch (e) {
+      hzpLogResponse(hzpCtx, resp.status, 'manifest-passthrough', { ct: contentType, error: String(e && e.message || e) });
       return new Response(responseBodyForStatus(resp.status, resp.body), { status: resp.status, statusText: resp.statusText, headers: manH });
     }
   }
@@ -6529,8 +7973,10 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
       hlsH.delete('Content-Length');
       hlsH.delete('Content-Encoding');
       hlsH.delete('Transfer-Encoding');
+      hzpLogResponse(hzpCtx, resp.status, 'hls', { ct: hlsCt, bytes: hlsText.length });
       return new Response(responseBodyForStatus(resp.status, hlsText), { status: resp.status, statusText: resp.statusText, headers: hlsH });
     } catch (eHls) {
+      hzpLogResponse(hzpCtx, resp.status, 'hls-passthrough', { ct: contentType, error: String(eHls && eHls.message || eHls) });
       return new Response(responseBodyForStatus(resp.status, resp.body), { status: resp.status, statusText: resp.statusText, headers: hlsH });
     }
   }
@@ -6538,28 +7984,32 @@ async function handleRequest(request, runtimeConfig, pathOverride) {
   var streamH = passThroughHeaders(resp, host, url.origin, secureCk, request.headers.get('Origin'));
   var noCacheRequest = !!(proxyQuery && proxyQuery.nocache);
   if (noCacheRequest) {
-    
     streamH.set('Cache-Control', 'no-store, no-cache, must-revalidate');
     streamH.set('Pragma', 'no-cache');
     streamH.delete('ETag');
     streamH.delete('Last-Modified');
     streamH.delete('Expires');
   }
+  var streamCtEssence = String(streamH.get('Content-Type') || '').toLowerCase().split(';')[0].trim();
+  if (/\.wasm(?:$|[?#])/i.test(targetURLObject.pathname + targetURLObject.search) && (!streamCtEssence || streamCtEssence === 'application/octet-stream' || streamCtEssence === 'binary/octet-stream')) {
+    streamH.set('Content-Type', 'application/wasm');
+    streamCtEssence = 'application/wasm';
+  }
   var isCacheable = false;
-  if (HZP.CACHE_ASSETS && !noCacheRequest && request.method === 'GET' && resp.status === 200 && !streamH.has('Set-Cookie')) {
-    var ct = contentType.toLowerCase().split(';')[0].trim();
-    isCacheable = /image\/|font\/|css|javascript|video\/|audio\//.test(ct) && ct !== '';
+  if (HZP.CACHE_ASSETS && !hzpVirtual && !noCacheRequest && request.method === 'GET' && resp.status === 200 && !streamH.has('Set-Cookie')) {
+    isCacheable = /image\/|font\/|css|javascript|video\/|audio\//.test(streamCtEssence) && streamCtEssence !== '';
   }
   if (isCacheable) {
     try {
       streamH.set('Cache-Control', 'public, max-age=86400');
       var cacheable = new Response(resp.clone().body, { status: resp.status, statusText: resp.statusText, headers: streamH });
       hzpCachePut(request.url, cacheable);
+      hzpLogResponse(hzpCtx, resp.status, 'stream-cache', { ct: streamCtEssence, cookies: hzpLogCountCookies(streamH) });
       return new Response(responseBodyForStatus(resp.status, resp.body), { status: resp.status, statusText: resp.statusText, headers: streamH });
-    } catch (e) {   }
+    } catch (e) {}
   }
+  hzpLogResponse(hzpCtx, resp.status, 'stream', { ct: streamCtEssence || contentType, cookies: hzpLogCountCookies(streamH) });
   var outBody = responseBodyForStatus(resp.status, resp.body);
-  try { if (outBody && resp.headers.get('Content-Encoding')) outBody = noLengthBody(outBody); } catch (e) {}
   return new Response(outBody, { status: resp.status, statusText: resp.statusText, headers: streamH });
 }
 
@@ -6610,32 +8060,32 @@ function passThroughHeaders(resp, host, proxyOrigin, secureAttr, requestOrigin) 
   h.delete('Content-Length');
   h.delete('Content-Encoding');
   h.delete('Transfer-Encoding');
-  if (/(^|\.)(?:play\.xbox\.com|login\.live\.com|login\.microsoftonline\.com)$/i.test(host)) {
+  if (/(^|\.)(?:play\.xbox\.com|login\.live\.com|login\.microsoftonline\.com|sisu\.xboxlive\.com|account\.live\.com|msftauth\.net|msftauthimages\.net)$/i.test(host)) {
     var hzpSetCookies = typeof resp.headers.getSetCookie === 'function' ? resp.headers.getSetCookie() : [];
-    console.error('[hzp-set-cookie]', JSON.stringify({
-      host: host,
-      cookies: hzpSetCookies.map(function (c) {
+    if (hzpSetCookies.length) {
+      var hzpCookieNames = [];
+      var hzpCookieAttrs = {};
+      hzpSetCookies.forEach(function (c) {
         var parts = String(c).split(';').map(function (p) { return p.trim(); });
         var first = parts.shift() || '';
         var eq = first.indexOf('=');
-        return {
-          name: eq === -1 ? first : first.slice(0, eq),
-          attrs: parts.map(function (p) { return p.split('=')[0].toLowerCase(); }),
-          secure: /;\s*secure\s*(?:;|$)/i.test(c),
-          httpOnly: /;\s*httponly\s*(?:;|$)/i.test(c),
-          sameSite: (/;\s*samesite\s*=\s*([^;]+)/i.exec(c) || [])[1] || null,
-          maxAge: (/;\s*max-age\s*=\s*([^;]+)/i.exec(c) || [])[1] || null
-        };
-      })
-    }));
+        var name = eq === -1 ? first : first.slice(0, eq);
+        hzpCookieNames.push(name);
+        parts.forEach(function (p) {
+          var key = p.split('=')[0].toLowerCase();
+          if (key) hzpCookieAttrs[key] = true;
+        });
+      });
+      hzpLog('info', 'set-cookie', { host: host, count: hzpSetCookies.length, names: hzpCookieNames.slice(0, 24), attrs: Object.keys(hzpCookieAttrs).sort(), secureAttr: !!secureAttr });
+    }
   }
-  rewriteSetCookieOnHeaders(resp, h, host, secureAttr, !HZP.COOKIE_ISOLATION);
+  rewriteSetCookieOnHeaders(resp, h, host, secureAttr, false);
   rewriteResponseUrlHeaders(h, resp.url, proxyOrigin);
   return h;
 }
 
 function resolveUpgradeRequest(request) {
-  var host = request.headers.host || '127.0.0.1';
+  var host = request.headers.host || 'localhost';
   var url = new URL('http://' + host + (request.url || '/'));
   var pathname = url.pathname;
   var extras = '';
@@ -6749,7 +8199,7 @@ async function tunnelWebSocket(request, clientSocket, head, target, originHint) 
   });
   var cookie = request.headers.cookie;
   if (cookie) {
-    var upstreamCookie = HZP.COOKIE_ISOLATION ? encodeRequestCookie(cookie, targetObject.hostname) : cookie;
+    var upstreamCookie = encodeRequestCookie(cookie, targetObject.hostname);
     if (upstreamCookie) lines.push('Cookie: ' + upstreamCookie);
   }
   var requestText = lines.join('\r\n') + '\r\n\r\n';
@@ -6781,6 +8231,109 @@ async function tunnelWebSocket(request, clientSocket, head, target, originHint) 
   clientSocket.on('close', function () { try { if (upstream) upstream.destroy(); } catch (e) {} });
 }
 
+function hzpWsFrame(opcode, payload) {
+  var len = payload ? payload.length : 0;
+  var header;
+  if (len < 126) {
+    header = Buffer.from([0x80 | opcode, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeUInt32BE(Math.floor(len / 4294967296), 2);
+    header.writeUInt32BE(len >>> 0, 6);
+  }
+  return payload && len ? Buffer.concat([header, payload]) : header;
+}
+
+async function hzpServeVirtualEcho(clientSocket, request, head) {
+  var key = request.headers['sec-websocket-key'];
+  if (!key) {
+    try { clientSocket.end('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n'); } catch (e) {}
+    return;
+  }
+  var cryptoModule = await import('node:crypto');
+  var accept = cryptoModule.createHash('sha1').update(String(key) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  var lines = ['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', 'Sec-WebSocket-Accept: ' + accept];
+  var proto = request.headers['sec-websocket-protocol'];
+  if (proto) lines.push('Sec-WebSocket-Protocol: ' + String(proto).split(',')[0].trim());
+  try { clientSocket.write(lines.join('\r\n') + '\r\n\r\n'); } catch (eWrite) { return; }
+  var buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+  var fragOpcode = 0;
+  var fragChunks = [];
+  function send(opcode, payload) {
+    try { clientSocket.write(hzpWsFrame(opcode, payload)); } catch (eSend) {}
+  }
+  function handleFrame(fin, opcode, payload) {
+    if (opcode === 0x8) {
+      send(0x8, payload.slice(0, 2));
+      try { clientSocket.end(); } catch (eClose) {}
+      return false;
+    }
+    if (opcode === 0x9) { send(0xA, payload); return true; }
+    if (opcode === 0xA) return true;
+    if (opcode === 0x0) {
+      if (!fragOpcode) return true;
+      fragChunks.push(payload);
+      if (fin) {
+        var whole = Buffer.concat(fragChunks);
+        fragChunks = [];
+        send(fragOpcode, whole);
+        fragOpcode = 0;
+      }
+      return true;
+    }
+    if (opcode === 0x1 || opcode === 0x2) {
+      if (fin) send(opcode, payload);
+      else { fragOpcode = opcode; fragChunks = [payload]; }
+    }
+    return true;
+  }
+  function process() {
+    while (buf.length >= 2) {
+      var b0 = buf[0], b1 = buf[1];
+      var fin = (b0 & 0x80) !== 0;
+      var opcode = b0 & 0x0f;
+      var masked = (b1 & 0x80) !== 0;
+      var len = b1 & 0x7f;
+      var offset = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = buf.readUInt32BE(2) * 4294967296 + buf.readUInt32BE(6);
+        offset = 10;
+      }
+      if (len > 4 * 1024 * 1024) {
+        send(0x8, Buffer.from([0x03, 0xF1]));
+        try { clientSocket.end(); } catch (eBig) {}
+        return;
+      }
+      var maskOffset = offset;
+      if (masked) offset += 4;
+      if (buf.length < offset + len) return;
+      var payload = Buffer.from(buf.slice(offset, offset + len));
+      if (masked) {
+        for (var i = 0; i < payload.length; i++) payload[i] ^= buf[maskOffset + (i % 4)];
+      }
+      buf = buf.slice(offset + len);
+      try { if (!handleFrame(fin, opcode, payload)) return; } catch (eFrame) { return; }
+    }
+  }
+  clientSocket.on('data', function (chunk) {
+    try { buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk); process(); } catch (eData) {}
+  });
+  clientSocket.on('error', function () {});
+  try { process(); } catch (eFirst) {}
+}
+
 export async function handleUpgrade(request, clientSocket, head, runtimeConfig) {
   applyRuntimeConfig(runtimeConfig);
   if (!HZP.WEB_SOCKET) {
@@ -6792,6 +8345,13 @@ export async function handleUpgrade(request, clientSocket, head, runtimeConfig) 
     try { clientSocket.destroy(); } catch (e) {}
     return;
   }
+  try {
+    var wsTarget = new URL(resolved.target);
+    if (hzpIsVirtualHost(wsTarget.hostname) && (wsTarget.pathname === '/echo' || wsTarget.pathname === '/assets/echo')) {
+      await hzpServeVirtualEcho(clientSocket, request, head);
+      return;
+    }
+  } catch (eVirtualWs) {}
   await tunnelWebSocket(request, clientSocket, head, resolved.target, resolved.originHint);
 }
 
@@ -6863,7 +8423,7 @@ export async function createNodeServer(options) {
   var server = http.createServer({ maxHeaderSize: 128 * 1024 }, async function (req, res) {
     try {
       var proto = req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http');
-      var hostHeader = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1';
+      var hostHeader = req.headers['x-forwarded-host'] || req.headers.host || 'localhost';
       var requestUrl = new URL(proto + '://' + hostHeader + (req.url || '/'));
       var headers = new Headers();
       Object.keys(req.headers).forEach(function (name) {
